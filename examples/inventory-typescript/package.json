@@ -1,0 +1,14 @@
+{
+  "name": "inventory-service",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "26.15.1" },
+  "scripts": {
+    "start": "node server.ts",
+    "test": "node --test inventory.test.ts exports.test.ts"
+  },
+  "dependencies": {
+    "@ukku/runtime": "0.1.0"
+  }
+}

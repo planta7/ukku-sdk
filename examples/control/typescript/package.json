@@ -1,0 +1,9 @@
+{
+  "name": "list-products",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "26.15.1" },
+  "scripts": { "start": "node products.ts" },
+  "dependencies": { "@ukku/control": "0.1.0" }
+}

@@ -1,0 +1,122 @@
+{
+  "version": "2026-12-12",
+  "runtime": {
+    "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+    "clock": 1800000000,
+    "nonce": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+    "target": "https://validator.example/validate?order=b&order=a",
+    "request_body": "{\"api_key\":\"fixture\",\"scope\":\"reports:read\"}",
+    "request_fields": [
+      [
+        "\"@method\"",
+        "POST"
+      ],
+      [
+        "\"@target-uri\"",
+        "https://validator.example/validate?order=b&order=a"
+      ],
+      [
+        "\"content-type\"",
+        "application/json"
+      ],
+      [
+        "\"content-digest\"",
+        "sha-256=:7he0ck6m6IwhdX+mY0VfgM4AGmCVkiIFDl2uAX5P9zc=:"
+      ],
+      [
+        "\"ukku-license-lineage-id\"",
+        "11592f59-02a6-42f3-a70a-04ad8ff5d920"
+      ],
+      [
+        "\"ukku-license-id\"",
+        "e64e1f31-57b1-42b9-b20c-4bdedf721512"
+      ],
+      [
+        "\"ukku-version\"",
+        "2026-12-12"
+      ]
+    ],
+    "request_headers": {
+      "content-type": "application/json",
+      "content-digest": "sha-256=:7he0ck6m6IwhdX+mY0VfgM4AGmCVkiIFDl2uAX5P9zc=:",
+      "ukku-license-lineage-id": "11592f59-02a6-42f3-a70a-04ad8ff5d920",
+      "ukku-license-id": "e64e1f31-57b1-42b9-b20c-4bdedf721512",
+      "ukku-version": "2026-12-12",
+      "signature-input": "sig1=(\"@method\" \"@target-uri\" \"content-type\" \"content-digest\" \"ukku-license-lineage-id\" \"ukku-license-id\" \"ukku-version\");created=1800000000;expires=1800000060;nonce=\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8\";keyid=\"fixture\";alg=\"ed25519\";tag=\"ukku-runtime-enrollment-v1\"",
+      "signature": "sig1=:iQT7vT9GvQwf/t0y0y0cQbThNrZX1JI9VnSSXo/CtMfLGmKRGd73+qiARIkVAFrLEUrr5WeJZ5oKU7fQhMUEDg==:"
+    },
+    "request_signature_base": "\"@method\": POST\n\"@target-uri\": https://validator.example/validate?order=b&order=a\n\"content-type\": application/json\n\"content-digest\": sha-256=:7he0ck6m6IwhdX+mY0VfgM4AGmCVkiIFDl2uAX5P9zc=:\n\"ukku-license-lineage-id\": 11592f59-02a6-42f3-a70a-04ad8ff5d920\n\"ukku-license-id\": e64e1f31-57b1-42b9-b20c-4bdedf721512\n\"ukku-version\": 2026-12-12\n\"@signature-params\": (\"@method\" \"@target-uri\" \"content-type\" \"content-digest\" \"ukku-license-lineage-id\" \"ukku-license-id\" \"ukku-version\");created=1800000000;expires=1800000060;nonce=\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8\";keyid=\"fixture\";alg=\"ed25519\";tag=\"ukku-runtime-enrollment-v1\"",
+    "response_status": 429,
+    "response_body": "{\"valid\":false,\"reason\":\"rate_limited\"}",
+    "response_headers": {
+      "content-type": "application/json",
+      "content-digest": "sha-256=:Jp4E2B5Eer936IQ5GqVma0RoEVXWtC075kGfgLFzuQ8=:",
+      "cache-control": "no-store",
+      "ukku-version": "2026-12-12",
+      "ratelimit": "limit=2",
+      "retry-after": "3",
+      "signature-input": "sig1=(\"@status\" \"content-type\" \"content-digest\" \"cache-control\" \"ukku-version\" \"ratelimit\" \"retry-after\" \"@method\";req \"@target-uri\";req \"content-type\";req \"content-digest\";req \"ukku-license-lineage-id\";req \"ukku-license-id\";req \"ukku-version\";req);created=1800000000;expires=1800000060;nonce=\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8\";keyid=\"response\";alg=\"ed25519\";tag=\"ukku-runtime-response-v1\"",
+      "signature": "sig1=:ka8cedTzara6EGp7k1bnmyNnqW4appNB3u0aJ9dt7XZ7xB1jGsuJFoiVNRQ5D6h+LBVmi+FOpr5e7jEs3s3uCQ==:"
+    },
+    "response_signature_base": "\"@status\": 429\n\"content-type\": application/json\n\"content-digest\": sha-256=:Jp4E2B5Eer936IQ5GqVma0RoEVXWtC075kGfgLFzuQ8=:\n\"cache-control\": no-store\n\"ukku-version\": 2026-12-12\n\"ratelimit\": limit=2\n\"retry-after\": 3\n\"@method\";req: POST\n\"@target-uri\";req: https://validator.example/validate?order=b&order=a\n\"content-type\";req: application/json\n\"content-digest\";req: sha-256=:7he0ck6m6IwhdX+mY0VfgM4AGmCVkiIFDl2uAX5P9zc=:\n\"ukku-license-lineage-id\";req: 11592f59-02a6-42f3-a70a-04ad8ff5d920\n\"ukku-license-id\";req: e64e1f31-57b1-42b9-b20c-4bdedf721512\n\"ukku-version\";req: 2026-12-12\n\"@signature-params\": (\"@status\" \"content-type\" \"content-digest\" \"cache-control\" \"ukku-version\" \"ratelimit\" \"retry-after\" \"@method\";req \"@target-uri\";req \"content-type\";req \"content-digest\";req \"ukku-license-lineage-id\";req \"ukku-license-id\";req \"ukku-version\";req);created=1800000000;expires=1800000060;nonce=\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8\";keyid=\"response\";alg=\"ed25519\";tag=\"ukku-runtime-response-v1\"",
+    "retry_seconds": 3,
+    "retry_vectors": [
+      {
+        "header": "0",
+        "seconds": 0
+      },
+      {
+        "header": "3",
+        "seconds": 3
+      },
+      {
+        "header": "0003",
+        "seconds": 3
+      },
+      {
+        "header": "9223372036",
+        "seconds": 9223372036
+      },
+      {
+        "header": "9223372037",
+        "seconds": null
+      },
+      {
+        "header": "999999999999999999999",
+        "seconds": null
+      },
+      {
+        "header": "-1",
+        "seconds": null
+      },
+      {
+        "header": "+3",
+        "seconds": null
+      },
+      {
+        "header": "3.5",
+        "seconds": null
+      },
+      {
+        "header": "Wed, 21 Oct 2015 07:28:00 GMT",
+        "seconds": null
+      }
+    ]
+  },
+  "numeric": {
+    "json": "{\"limit\":9223372036854775807,\"fraction\":0.012345678901234567890}",
+    "integer": "9223372036854775807",
+    "decimal": "0.012345678901234567890"
+  },
+  "control": {
+    "id": "item/route",
+    "request_etag": "\"rev-4\"",
+    "response_etag": "\"rev-5\"",
+    "offset": 0,
+    "limit": 12,
+    "search": "Needle %_",
+    "status": 412,
+    "reason": "stale_revision"
+  }
+}

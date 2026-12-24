@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(CURL 8.24.0 CONFIG)
+find_dependency(OpenSSL 4.1.1)
+find_dependency(nlohmann_json 3.12.0 CONFIG)
+find_dependency(Threads)
+include("${CMAKE_CURRENT_LIST_DIR}/ukkuRuntimeTargets.cmake")
