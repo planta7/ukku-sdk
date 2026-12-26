@@ -4,7 +4,8 @@
 `GET /catalog` returns product codes to a storefront with a publishable key.
 The service passes the browser’s Origin header and the direct client address to ukku.
 
-Generated with the [ukku-integration skill](https://ukku.io/SKILL.md) provided by ukku.
+Use the [ukku-integration skill](https://ukku.io/SKILL.md)
+to adapt the example to your application.
 
 ## Run the service
 

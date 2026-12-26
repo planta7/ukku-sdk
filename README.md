@@ -8,7 +8,7 @@ licenses and API keys for an organization.
 
 [ukku.io](https://ukku.io/) · [Documentation](https://ukku.io/docs) · [Runtime examples](#try-the-examples) · [Control](#control) · [Packages](#packages) · [OpenAPI](https://ukku.io/docs/openapi.yaml)
 
-**[v0.1.0](https://github.com/planta7/ukku-sdk/tree/v0.1.0)** · [Go runtime](runtime/) · [Go Control](control/) · [C++ guide](cpp/README.md) · [Examples](examples/README.md) · [MIT license](LICENSE)
+**[v0.2.0](https://github.com/planta7/ukku-sdk/tree/v0.2.0)** · [Go runtime](runtime/) · [Go Control](control/) · [C++ guide](cpp/README.md) · [Examples](examples/README.md) · [MIT license](LICENSE)
 
 ## Try the examples
 
@@ -24,9 +24,11 @@ instructions, a basic access check and an advanced example.
 | C++ | [`inventory-cpp`](examples/inventory-cpp/README.md) | [`inventory.hpp`](examples/inventory-cpp/inventory.hpp) | [`exports.hpp`](examples/inventory-cpp/exports.hpp) |
 | Java | [`inventory-jvm`](examples/inventory-jvm/README.md#java) | [`src/main/java/Inventory.java`](examples/inventory-jvm/src/main/java/Inventory.java) | [`src/main/java/Exports.java`](examples/inventory-jvm/src/main/java/Exports.java) |
 | Kotlin | [`inventory-jvm`](examples/inventory-jvm/README.md#kotlin) | [`src/main/kotlin/Inventory.kt`](examples/inventory-jvm/src/main/kotlin/Inventory.kt) | [`src/main/kotlin/Exports.kt`](examples/inventory-jvm/src/main/kotlin/Exports.kt) |
+| Rust | [`inventory-rust`](examples/inventory-rust/README.md) | [`src/main.rs`](examples/inventory-rust/src/main.rs) | [`src/exports.rs`](examples/inventory-rust/src/exports.rs) |
+| .NET | [`inventory-dotnet`](examples/inventory-dotnet/README.md) | [`Inventory.cs`](examples/inventory-dotnet/Inventory.cs) | [`Exports.cs`](examples/inventory-dotnet/Exports.cs) |
 
-These examples were generated with the [ukku-integration skill](https://ukku.io/SKILL.md)
-provided by ukku. To adapt one to your application, choose a
+To adapt an example with the [ukku-integration skill](https://ukku.io/SKILL.md),
+choose a
 [starter prompt](https://ukku.io/docs/ai) and describe the operation you want to protect.
 
 ### Basic example · Check inventory and catalog access
@@ -44,7 +46,7 @@ and leave one-time authorization optional for these reads.
   on `127.0.0.1:8080`. Send one `Authorization: Bearer <key>` header.
   Keep the secret key on the calling server. For the catalog test, allow
   `https://shop.example` on the key and send that origin with the request.
-- **C++, Java and Kotlin** write CSV. Save the secret key in `consumer.key`
+- **C++, Java, Kotlin, Rust and .NET** write CSV. Save the secret key in `consumer.key`
   and the publishable key in `catalog.key` in the private bundle directory.
   Use a separate catalog key without browser origin or per-IP restrictions.
   Check the exit code before using the CSV.
@@ -56,7 +58,7 @@ Return data only after the SDK verifies a positive decision.
 
 A signed-in user approves a selection of inventory records and has 60 seconds
 to start one export. You can run the [checks with sample approvals](examples/README.md#approve-one-export)
-in any of the six languages without a sandbox.
+in any of the eight languages without a sandbox.
 
 To use the handlers in your HTTPS application, grant `exports:create` to
 the license and a separate publishable key. Allow the storefront’s origin
@@ -81,12 +83,11 @@ The inventory and catalog examples use the same commands online and offline.
 Set `UKKU_EXAMPLE_BUNDLE_DIR` to the private directory with `license.json`
 and `enrollment.pem`. Set `UKKU_RUNTIME_INSTANCE_ID` to `replica-a`.
 Keep the replica ID, `replica-a/instance.pem` and `replica-a/lease.json`
-together across restarts. Give each running copy its own replica.
+together across restarts. Use a separate ID, key and lease file for each running copy.
 
 - For [online validation](examples/README.md#validate-online), set
   `UKKU_VALIDATOR_URL` to `https://api.ukku.io`. Get the public response keys
-  from your ukku administrator through an authenticated channel independent
-  of the validator.
+  from your ukku administrator through an authenticated channel separate from the validation service.
 - For [offline validation with Outpost](examples/README.md#use-outpost),
   use the activated offline license and its enrollment key. Set
   `UKKU_VALIDATOR_URL` to the installation’s exact HTTPS origin. Ask the
@@ -103,8 +104,9 @@ for client configuration and lease management.
 
 [List products](examples/control/README.md) in
 [Go](examples/control/go/main.go), [TypeScript](examples/control/typescript/products.ts),
-[Java](examples/control/jvm/src/main/java/Products.java) or
-[Kotlin](examples/control/jvm/src/main/kotlin/Products.kt).
+[Java](examples/control/jvm/src/main/java/Products.java),
+[Kotlin](examples/control/jvm/src/main/kotlin/Products.kt),
+[Rust](examples/control/rust/src/main.rs) or [.NET](examples/control/dotnet/Products.cs).
 Each example lists up to 25 product slugs for the operator’s selected
 organization. An empty list is a successful result.
 
@@ -130,14 +132,16 @@ instance leases and read product configuration.
 | [Python](#python) | `ukku-runtime` on PyPI | — |
 | [C++20](#c-runtime) | `ukku-runtime` for Conan | — |
 | [Java and Kotlin](#java-and-kotlin) | `io.ukku:runtime` | `io.ukku:control` |
+| [Rust](#rust) | `ukku-runtime` on crates.io | `ukku-control` |
+| [.NET](#net) | `Ukku.Runtime` on NuGet | `Ukku.Control` |
 
 ### Go
 
 Use Go 1.27.5 or later.
 
 ```sh
-go get github.com/planta7/ukku-sdk/runtime@v0.1.0
-go get github.com/planta7/ukku-sdk/control@v0.1.0
+go get github.com/planta7/ukku-sdk/runtime@v0.2.0
+go get github.com/planta7/ukku-sdk/control@v0.2.0
 ```
 
 <details>
@@ -237,8 +241,8 @@ Use Node.js 22 or later for runtime checks. The HTTP and Control examples
 use Node.js 26.15.1.
 
 ```sh
-npm install --save-exact @ukku/runtime@0.1.0
-npm install --save-exact @ukku/control@0.1.0
+npm install --save-exact @ukku/runtime@0.2.0
+npm install --save-exact @ukku/control@0.2.0
 ```
 
 ### Python
@@ -246,7 +250,7 @@ npm install --save-exact @ukku/control@0.1.0
 Use Python 3.12 or later. Install the runtime in a virtual environment.
 
 ```sh
-python -m pip install ukku-runtime==0.1.0
+python -m pip install ukku-runtime==0.2.0
 ```
 
 ### C++ runtime
@@ -255,12 +259,12 @@ Install the **C++20 runtime** with Conan 2, a configured compiler profile
 and CMake 4.5 or later. The source tree includes the pinned libcurl recipe.
 
 ```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/planta7/ukku-sdk.git
+git clone --branch v0.2.0 --depth 1 https://github.com/planta7/ukku-sdk.git
 conan export ukku-sdk/cpp/packaging/libcurl
 conan create ukku-sdk/cpp -s compiler.cppstd=20 --build=missing
 ```
 
-Add `ukku-runtime/0.1.0` to your Conan requirements. Generate CMake
+Add `ukku-runtime/0.2.0` to your Conan requirements. Generate CMake
 dependencies with `CMakeDeps`. Replace `my_app` with your CMake target.
 
 ```cmake
@@ -274,8 +278,25 @@ Use Java 17 or later. Enable Maven Central and add the dependencies you
 need to your Gradle Kotlin build.
 
 ```kotlin
-implementation("io.ukku:runtime:0.1.0")
-implementation("io.ukku:control:0.1.0")
+implementation("io.ukku:runtime:0.2.0")
+implementation("io.ukku:control:0.2.0")
+```
+
+### Rust
+
+Use Tokio and Cargo with the Rust 2024 edition.
+
+```sh
+cargo add ukku-runtime@=0.2.0 ukku-control@=0.2.0
+```
+
+### .NET
+
+Use C# with .NET 10 or later.
+
+```sh
+dotnet package add Ukku.Runtime --version 0.2.0
+dotnet package add Ukku.Control --version 0.2.0
 ```
 
 ---

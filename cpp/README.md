@@ -4,14 +4,14 @@ Use the C++20 SDK on a trusted server. Link the CMake target
 `ukku::runtime` and include `<ukku/runtime.hpp>`.
 
 [Download the examples and tests](https://ukku.io/ukku-examples.zip) and open
-`examples/inventory-cpp/README.md`. The examples were generated with the
-[ukku-integration skill](https://ukku.io/SKILL.md) provided by ukku.
+`examples/inventory-cpp/README.md`. Use the [ukku-integration skill](https://ukku.io/SKILL.md)
+to adapt the example to your application.
 
 ## Configure a replica
 
 For online validation, set `UKKU_VALIDATOR_URL` to `https://api.ukku.io`.
 Get the public response keys from your ukku administrator through an
-authenticated channel independent of the validator. For offline validation,
+authenticated channel separate from the validation service. For offline validation,
 use the exact HTTPS origin of [Outpost](https://ukku.io/docs/outpost) and
 the output of `ukku-outpost response-jwks` from the trusted host.
 
@@ -158,7 +158,7 @@ conan export packaging/libcurl
 conan create . -s compiler.cppstd=20 --build=missing
 ```
 
-Require `ukku-runtime/0.1.0` and generate CMake dependencies with Conan
+Require `ukku-runtime/0.2.0` and generate CMake dependencies with Conan
 `CMakeDeps` to use the same target.
 
 ## Check a secret key

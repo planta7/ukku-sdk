@@ -1,14 +1,14 @@
 # ukku SDK examples
 
-These examples were generated with the [ukku-integration skill](https://ukku.io/SKILL.md)
-provided by ukku. To adapt one to your application, choose a [starter prompt](https://ukku.io/docs/ai)
+To adapt an example with the [ukku-integration skill](https://ukku.io/SKILL.md),
+choose a [starter prompt](https://ukku.io/docs/ai)
 and describe the operation you want to protect.
 
 ## List products
 
 Use the [Control SDK](control/README.md) to list products for your selected
 organization in [Go](control/README.md#go), [TypeScript](control/README.md#typescript),
-[Java](control/README.md#java) or [Kotlin](control/README.md#kotlin).
+[Java](control/README.md#java), [Kotlin](control/README.md#kotlin), [Rust](control/README.md#rust) or [.NET](control/README.md#net).
 
 ## Check an API key
 
@@ -23,6 +23,8 @@ for online validation or [offline validation with Outpost](#use-outpost).
 | [C++](inventory-cpp/README.md) | CSV export | `ukku-runtime` for Conan |
 | [Java](inventory-jvm/README.md#java) | CSV export | `io.ukku:runtime` |
 | [Kotlin](inventory-jvm/README.md#kotlin) | CSV export | `io.ukku:runtime` |
+| [Rust](inventory-rust/README.md) | CSV export | `ukku-runtime` |
+| [.NET](inventory-dotnet/README.md) | CSV export | `Ukku.Runtime` |
 
 ### Prepare a sandbox
 
@@ -49,7 +51,7 @@ running copy its own replica.
 ### Validate online
 
 Get the public response keys from your ukku administrator through an authenticated
-channel independent of the validator. Save the JSON in a trusted file. Set
+channel separate from the validation service. Save the JSON in a trusted file. Set
 `UKKU_RUNTIME_RESPONSE_JWKS` to its contents before starting the example.
 Restart after a key rotation.
 
@@ -115,6 +117,8 @@ the checks without a sandbox.
 | C++ | [exports.hpp](inventory-cpp/exports.hpp) | [C++ checks](inventory-cpp/README.md#approve-one-export) |
 | Java | [Exports.java](inventory-jvm/src/main/java/Exports.java) | [JVM checks](inventory-jvm/README.md#approve-one-export) |
 | Kotlin | [Exports.kt](inventory-jvm/src/main/kotlin/Exports.kt) | [JVM checks](inventory-jvm/README.md#approve-one-export) |
+| Rust | [src/exports.rs](inventory-rust/src/exports.rs) | [Rust checks](inventory-rust/README.md#approve-one-export) |
+| .NET | [Exports.cs](inventory-dotnet/Exports.cs) | [.NET checks](inventory-dotnet/README.md#approve-one-export) |
 
 To use [one-time authorization](https://ukku.io/docs/api-keys#approve-one-operation)
 in your application, grant `exports:create` to the license and a separate

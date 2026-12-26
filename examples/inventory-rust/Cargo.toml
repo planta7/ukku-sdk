@@ -1,0 +1,9 @@
+[package]
+name = "ukku-inventory-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ukku-runtime = "=0.2.0"
+tokio = { version = "=1.55.0", features = ["macros", "rt"] }

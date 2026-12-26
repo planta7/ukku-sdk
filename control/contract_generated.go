@@ -112,14 +112,6 @@ const (
 	ConsumerStatusSuspended ConsumerStatus = "suspended"
 )
 
-type CurrentOperatorPlatformRole string
-
-const (
-	CurrentOperatorPlatformRoleAdmin   CurrentOperatorPlatformRole = "admin"
-	CurrentOperatorPlatformRoleSupport CurrentOperatorPlatformRole = "support"
-	CurrentOperatorPlatformRoleEmpty   CurrentOperatorPlatformRole = ""
-)
-
 type DashboardSessionWriteSessionKind string
 
 const (
@@ -1220,14 +1212,13 @@ type ContractPreviewWrite struct {
 }
 
 type CurrentOperator struct {
-	Admin           bool                         `json:"admin"`
-	DisplayName     string                       `json:"display_name"`
-	ID              UUID                         `json:"id"`
-	PasskeyVerified bool                         `json:"passkey_verified"`
-	PlatformRole    *CurrentOperatorPlatformRole `json:"platform_role,omitzero"`
-	Roles           []string                     `json:"roles"`
-	Type            string                       `json:"type"`
-	Username        string                       `json:"username"`
+	Admin           bool     `json:"admin"`
+	DisplayName     string   `json:"display_name"`
+	ID              UUID     `json:"id"`
+	PasskeyVerified bool     `json:"passkey_verified"`
+	Roles           []string `json:"roles"`
+	Type            string   `json:"type"`
+	Username        string   `json:"username"`
 }
 
 type DashboardOverview struct {
@@ -5268,7 +5259,7 @@ type RequestOrganizationExportParams struct {
 	Body OrganizationExportRequest
 }
 
-// RequestOrganizationExport Queue a portable archive after a fresh owner sign-in.
+// RequestOrganizationExport Request a data export after signing in again as an owner.
 func (c *Client) RequestOrganizationExport(ctx context.Context, params RequestOrganizationExportParams, options ...CallOptions) (OrganizationExport, error) {
 	return requestJSON[OrganizationExport](ctx, c, "POST", "/organizations/"+segment(string(params.ID))+"/exports", nil, nil, params.Body, true, []int{202}, options)
 }
@@ -5495,7 +5486,7 @@ type SimulateAuthorizationParams struct {
 	Body             AuthorizationSimulationRequest
 }
 
-// SimulateAuthorization Simulate stored authorization policy.
+// SimulateAuthorization Simulate access under the current rules.
 func (c *Client) SimulateAuthorization(ctx context.Context, params SimulateAuthorizationParams, options ...CallOptions) (AuthorizationSimulation, error) {
 	headers := make(http.Header)
 	headers.Set("Ukku-Organization", string(params.UkkuOrganization))

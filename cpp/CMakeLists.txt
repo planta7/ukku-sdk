@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.5)
-project(ukku_runtime VERSION 0.1.0 LANGUAGES CXX)
+project(ukku_runtime VERSION 0.2.0 LANGUAGES CXX)
 
 find_package(CURL 8.24.0 REQUIRED CONFIG)
 find_package(OpenSSL 4.1.1 REQUIRED)

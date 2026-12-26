@@ -3,7 +3,8 @@
 Use a secret key to export stock levels as CSV. Use a publishable key
 to list product codes without quantities.
 
-Generated with the [ukku-integration skill](https://ukku.io/SKILL.md) provided by ukku.
+Use the [ukku-integration skill](https://ukku.io/SKILL.md)
+to adapt the example to your application.
 
 Use JDK 17 or later and Gradle 9.9.4. [Prepare the sandbox](../README.md#prepare-a-sandbox)
 and choose [online validation](../README.md#validate-online) or

@@ -9,6 +9,6 @@
     "test": "node --test inventory.test.ts exports.test.ts"
   },
   "dependencies": {
-    "@ukku/runtime": "0.1.0"
+    "@ukku/runtime": "0.2.0"
   }
 }

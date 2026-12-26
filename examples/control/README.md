@@ -3,8 +3,8 @@
 List up to 25 product slugs for the organization you select. An empty list
 means the request succeeded and there are no products to show.
 
-These examples were generated with the [ukku-integration skill](https://ukku.io/SKILL.md)
-provided by ukku.
+Use the [ukku-integration skill](https://ukku.io/SKILL.md)
+to adapt the example to your application.
 
 ## Choose an organization
 
@@ -58,4 +58,22 @@ Run [Products.kt](jvm/src/main/kotlin/Products.kt) with JDK 17 or later and Grad
 ```sh
 cd jvm
 gradle -q run -Planguage=kotlin
+```
+
+## .NET
+
+Run [Products.cs](dotnet/Products.cs) with the .NET 11 SDK.
+
+```sh
+cd dotnet
+dotnet run
+```
+
+## Rust
+
+Run [src/main.rs](rust/src/main.rs) with Rust 1.101.0 and Tokio.
+
+```sh
+cd rust
+cargo run
 ```

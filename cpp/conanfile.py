@@ -7,7 +7,7 @@ from conan.tools.files import copy
 
 class UkkuRuntime(ConanFile):
     name = "ukku-runtime"
-    version = "0.1.0"
+    version = "0.2.0"
     license = "MIT"
     package_type = "header-library"
     settings = "os", "arch", "compiler", "build_type"
