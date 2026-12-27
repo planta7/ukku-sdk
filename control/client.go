@@ -86,6 +86,28 @@ func WithHTTPClient(client *http.Client) Option {
 	return func(c *Client) { c.http = client }
 }
 
+// Hosted connects to the hosted Control API using a fixed operator token.
+func Hosted(token string) (*Client, error) {
+	if !validToken(token) {
+		return nil, errors.New("expected a nonblank operator token")
+	}
+	return NewClient("https://console.ukku.io", WithToken(token))
+}
+
+func validToken(token string) bool {
+	return token != "" && !strings.ContainsAny(token, " \t\n\r")
+}
+
+// WithToken supplies a fixed bearer token. Use WithTokenSource for rotation.
+func WithToken(token string) Option {
+	return WithTokenSource(TokenSourceFunc(func(context.Context) (string, error) {
+		if !validToken(token) {
+			return "", errors.New("expected a nonblank operator token")
+		}
+		return token, nil
+	}))
+}
+
 // WithTokenSource configures credentials when a call supplies no bearer token.
 func WithTokenSource(source TokenSource) Option {
 	return func(c *Client) { c.token = source }
@@ -298,4 +320,62 @@ func noContent(ctx context.Context, c *Client, method, path string, query url.Va
 ) error {
 	_, _, err := exchange(ctx, c, method, path, query, headers, body, authenticated, statuses, options, "application/json")
 	return err
+}
+
+// Resource groups keep the caller's identity fixed. Raw operations still
+// support per-call bearer tokens for advanced integrations.
+func boundOptions(options []CallOptions) []CallOptions {
+	if len(options) != 1 || options[0].BearerToken == "" {
+		return options
+	}
+	opts := options[0]
+	opts.BearerToken = ""
+	return []CallOptions{opts}
+}
+
+var strongETag = regexp.MustCompile(`^"[!#-~]+"$`)
+
+// Revision returns the original quoted ETag. A conflict response never
+// supplies the revision for the next edit without another successful read.
+func (m ResponseMetadata) Revision() (StrongEntityTag, error) {
+	tags := m.Header.Values("ETag")
+	if m.StatusCode < 200 || m.StatusCode >= 300 || len(tags) != 1 || !strongETag.MatchString(tags[0]) {
+		return "", errors.New("expected a strong ETag from the original read")
+	}
+	return StrongEntityTag(tags[0]), nil
+}
+
+// Approval contains only the choices the operator has explicitly made.
+// A zero value requests the change with no confirmation or justification.
+type Approval struct {
+	Confirmed bool
+	Reason    string
+}
+
+// ReviewedChange binds an edit to the revision that the operator saw.
+type ReviewedChange struct {
+	revision     StrongEntityTag
+	confirmation *UkkuConfirm
+	audit        AuditInput
+}
+
+// Change prepares the headers and body for a conditional write. It never
+// performs the write, fills in confirmation or retries an approval challenge.
+func (m ResponseMetadata) Change(approval Approval) (ReviewedChange, error) {
+	rev, err := m.Revision()
+	if err != nil {
+		return ReviewedChange{}, err
+	}
+	c := ReviewedChange{revision: rev}
+	if approval.Confirmed {
+		c.confirmation = new(UkkuConfirmTrue)
+	}
+	if approval.Reason != "" {
+		reason := strings.TrimSpace(approval.Reason)
+		if reason == "" {
+			return ReviewedChange{}, errors.New("expected a nonblank reason")
+		}
+		c.audit.Reason = &reason
+	}
+	return c, nil
 }

@@ -1,7 +1,7 @@
 .venv/
 __pycache__/
-.env
+*.egg-info/
+ukku.json
+.ukku-state/
+*.key
 *.pem
-license.json
-lease.json
-consumer.key

@@ -2,13 +2,15 @@
 
 #include <condition_variable>
 #include <stop_token>
+#include <thread>
 
-#include <ukku/runtime/detail/signatures.hpp>
-#include <ukku/runtime/state.hpp>
+#include <ukku/runtime/start.hpp>
 
 namespace ukku::runtime {
 
 namespace detail {
+inline const std::regex token_shape{"ua_[A-Za-z0-9_-]{43}"};
+
 inline Decision validation_decision(const Verified& response, const ValidationInput& input) {
     const auto result = detail::decode(response.body);
     const auto& allowed = detail::field(result, "valid");
@@ -17,7 +19,6 @@ inline Decision validation_decision(const Verified& response, const ValidationIn
     const auto kind = detail::optional_text(result, "key_kind");
     const auto consumer = detail::optional_text(result, "consumer_id");
     const auto token = detail::optional_text(result, "authorization_token");
-    static const std::regex token_shape{"ua_[A-Za-z0-9_-]{43}"};
     if ((reason == "authorization_issued" ? (!input.issue_authorization_seconds || !token || !detail::matches(*token, token_shape)) : token.has_value()) ||
         (input.issue_authorization_seconds && reason == "valid") ||
         !allowed.is_boolean() || !detail::matches(reason, detail::key_id) ||
@@ -29,56 +30,19 @@ inline Decision validation_decision(const Verified& response, const ValidationIn
 }
 } // namespace detail
 
-inline Signer load_signer(const std::filesystem::path& path) {
-    auto raw = detail::read_file(path, 16 << 10);
-    struct Wipe {
-        std::string& value;
-        ~Wipe() { OPENSSL_cleanse(value.data(), value.size()); }
-    } wipe{raw};
-    constexpr std::string_view begin = "-----BEGIN PRIVATE KEY-----";
-    constexpr std::string_view end = "-----END PRIVATE KEY-----";
-    auto pem = detail::trim(raw);
-    Bytes decoded;
-    struct WipeBytes {
-        Bytes& value;
-        ~WipeBytes() { if (!value.empty()) OPENSSL_cleanse(value.data(), value.size()); }
-    } wipe_bytes{decoded};
-    auto data = detail::as_bytes(raw);
-    if (pem.starts_with("-----")) {
-        if (!pem.starts_with(begin) || !pem.ends_with(end) || pem.size() <= begin.size() + end.size())
-            throw std::invalid_argument("expected one unencrypted PKCS#8 private key");
-        std::string encoded(detail::trim(pem.substr(begin.size(), pem.size() - begin.size() - end.size())));
-        const Wipe wipe_encoded{encoded};
-        std::erase_if(encoded, [](char value) { return value == '\r' || value == '\n'; });
-        decoded = detail::unbase64(encoded);
-        data = decoded;
-    }
-    const auto* cursor = data.data();
-    std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> pkcs8(
-        d2i_PKCS8_PRIV_KEY_INFO(nullptr, &cursor, static_cast<long>(data.size())), PKCS8_PRIV_KEY_INFO_free);
-    if (!pkcs8 || cursor != data.data() + data.size())
-        throw std::invalid_argument("expected one unencrypted PKCS#8 private key");
-    return detail::make_signer({EVP_PKCS82PKEY(pkcs8.get()), EVP_PKEY_free});
-}
-
-inline LicenseIdentity read_license_identity(const std::filesystem::path& file) {
-    const auto envelope = detail::decode(detail::read_file(file, detail::max_response));
-    if (detail::text(envelope, "version") != "ukku-signed-envelope/v1" || detail::text(envelope, "algorithm") != "Ed25519")
-        throw AuthenticationError("invalid ukku runtime license envelope");
-    detail::unbase64(detail::text(envelope, "signature"), true, 64);
-    const auto payload = detail::unbase64(detail::text(envelope, "payload"), true);
-    const auto claims = detail::decode({reinterpret_cast<const char*>(payload.data()), payload.size()});
-    const auto& authentication = detail::field(claims, "deployment_authentication");
-    LicenseIdentity id{detail::text(claims, "id"), detail::text(claims, "license_lineage_id"),
-                       detail::text(authentication, "key_id"), detail::text(authentication, "thumbprint")};
-    detail::check_identity(id);
-    return id;
-}
-
 class RuntimeClient {
-public:
-    explicit RuntimeClient(Config config)
-        : transport_(config), license_(select_license(config)),
+    friend RuntimeClient start(StartOptions);
+
+    explicit RuntimeClient(detail::Prepared prepared)
+        : RuntimeClient(std::move(prepared.config), std::move(prepared.keys)) {
+        ensure_lease();
+        managed_ = true;
+        release_on_close_ = !prepared.retain_lease;
+        renewal_ = std::jthread([this](std::stop_token stop) { renew_background(stop); });
+    }
+
+    RuntimeClient(Config config, detail::VerificationKeys keys)
+        : transport_(config), keys_(std::move(keys)), license_(select_license(config)),
           enrollment_(std::move(config.enrollment_signer)), instance_(std::move(config.instance_signer)),
           instance_id_(std::move(config.instance_id)), instance_jwk_(detail::jwk(instance_)),
           instance_thumbprint_(detail::thumbprint(instance_jwk_)),
@@ -90,6 +54,55 @@ public:
         if (enrollment_thumbprint != license_.enrollment_thumbprint || enrollment_thumbprint == instance_thumbprint_)
             throw std::invalid_argument("runtime enrollment key must match the license and differ from the instance key");
     }
+
+public:
+    explicit RuntimeClient(Config config) : RuntimeClient(std::move(config), detail::VerificationKeys{}) {}
+
+    ~RuntimeClient() {
+        // Explicit close() reports release errors. Destruction must be safe while unwinding.
+        if (managed_) {
+            try { close(); } catch (...) {}
+        }
+    }
+
+    RuntimeClient& raw() { return *this; }
+
+    Status status() {
+        std::scoped_lock lock(mutex_);
+        if (!state_) return {instance_id_, {}, {}, false, renewal_failed_};
+        const auto& lease = state_->lease;
+        return {instance_id_, lease.id, lease.expires_at, !closed_ && lease.expires_at > detail::now(), renewal_failed_};
+    }
+
+    [[nodiscard]] AccessDecision check(const Access& input, const CallOptions& options = {}) {
+        return {validate(detail::request(input, "secret"), options)};
+    }
+
+    [[nodiscard]] AccessDecision check_public(const Access& input, const CallOptions& options = {}) {
+        return {validate(detail::request(input, "publishable"), options)};
+    }
+
+    AccessDecision require(const Access& input, const CallOptions& options = {}) {
+        return detail::require_allowed(check(input, options));
+    }
+
+    [[nodiscard]] Approval issue_authorization(const Access& input, int seconds = 60, const CallOptions& options = {}) {
+        if (detail::trim(input.operation_id).empty()) throw std::invalid_argument("supply an operation ID");
+        auto request = detail::request(input, "publishable");
+        request.issue_authorization_seconds = seconds;
+        return detail::approval({validate(request, options)});
+    }
+
+    AccessDecision redeem_authorization(const Access& input, std::string token, const CallOptions& options = {}) {
+        if (detail::trim(input.operation_id).empty() || !detail::matches(token, detail::token_shape))
+            throw std::invalid_argument("supply an operation ID and an authorization token");
+        auto request = detail::request(input, "publishable");
+        request.authorization_token = std::move(token);
+        return detail::require_allowed({validate(request, options)});
+    }
+
+    Settings config() { return {license_configuration()}; }
+    Settings config(std::string_view key) { return {api_key_configuration(key)}; }
 
     Lease ensure_lease(const CallOptions& options = {}) { return ensure(options); }
 
@@ -146,7 +159,49 @@ public:
     }
 
     void release(const CallOptions& options = {}) {
+        std::scoped_lock lifecycle(lifecycle_);
+        stop_renewal();
         std::scoped_lock lock(mutex_);
+        if (!closed_) release_lease(options);
+    }
+
+    void close() { close(release_on_close_); }
+
+    // Drain traffic first. Pass false to keep the current lease for a restart.
+    void close(bool release_lease_on_close) {
+        std::scoped_lock lifecycle(lifecycle_);
+        stop_renewal();
+        std::scoped_lock lock(mutex_);
+        if (std::exchange(closed_, true)) return;
+        if (release_lease_on_close) release_lease({});
+    }
+
+private:
+    void stop_renewal() {
+        if (renewal_.joinable()) {
+            renewal_.request_stop();
+            renewal_.join();
+        }
+    }
+
+    void renew_background(std::stop_token stop) {
+        std::condition_variable_any wake;
+        while (!stop.stop_requested()) {
+            bool failed = false;
+            try {
+                ensure_lease();
+            } catch (...) {
+                // Foreground requests also ensure a valid lease and propagate failures.
+                failed = true;
+            }
+            std::unique_lock lock(mutex_);
+            renewal_failed_ = failed;
+            const auto deadline = failed || !state_ ? detail::now() + std::chrono::seconds(5) : state_->renew_at;
+            wake.wait_until(lock, stop, deadline, [] { return false; });
+        }
+    }
+
+    void release_lease(const CallOptions& options) {
         load();
         if (!state_) return;
         const auto& lease = state_->lease;
@@ -165,7 +220,6 @@ public:
         save(std::nullopt);
     }
 
-private:
     struct Operation {
         std::string path;
         std::optional<Lease> lease;
@@ -243,6 +297,7 @@ private:
 
     Lease ensure(const CallOptions& options, std::string_view rejected = {}, bool force = false) {
         std::scoped_lock lock(mutex_);
+        if (closed_) throw StateError("ukku client closed");
         load();
         const Operation enrollment{std::string(contract::enroll_path), {}, {}, {}};
         Operation operation = enrollment;
@@ -371,6 +426,13 @@ private:
     std::mutex mutex_;
     bool loaded_{false};
     std::optional<LeaseState> state_;
+    std::mutex lifecycle_;
+    bool managed_{false}, release_on_close_{false}, renewal_failed_{false}, closed_{false};
+    std::jthread renewal_;
 };
+
+inline RuntimeClient start(StartOptions options = {}) {
+    return RuntimeClient(detail::prepare(std::move(options)));
+}
 
 } // namespace ukku::runtime

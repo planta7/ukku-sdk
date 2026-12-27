@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/url"
 )
@@ -297,8 +298,8 @@ const (
 type LicenseMode string
 
 const (
-	LicenseModeOnline        LicenseMode = "online"
-	LicenseModeOfflineServer LicenseMode = "offline_server"
+	LicenseModeOnline  LicenseMode = "online"
+	LicenseModeOutpost LicenseMode = "outpost"
 )
 
 type LicenseStatus string
@@ -1061,7 +1062,12 @@ type AnalyticsBreakdown struct {
 }
 
 type AnalyticsSummary struct {
-	AcceptedValidations          int64      `json:"accepted_validations"`
+	AcceptedValidations int64 `json:"accepted_validations"`
+	Activity            []struct {
+		Accepted    int64     `json:"accepted"`
+		Rejected    int64     `json:"rejected"`
+		WindowStart Timestamp `json:"window_start"`
+	} `json:"activity,omitzero"`
 	EnvironmentDeniedRate        float64    `json:"environment_denied_rate"`
 	EnvironmentDeniedValidations int64      `json:"environment_denied_validations"`
 	FirstOccurredAt              *Timestamp `json:"first_occurred_at,omitzero"`
@@ -2292,9 +2298,10 @@ type NotificationRuleConfig struct {
 }
 
 type OfflineResponseSigningKey struct {
-	KeyID     string           `json:"key_id"`
-	Proof     *Ed25519Proof    `json:"proof,omitzero"`
-	PublicJwk Ed25519PublicKey `json:"public_jwk"`
+	KeyID         string           `json:"key_id"`
+	Proof         Ed25519Proof     `json:"proof"`
+	PublicJwk     Ed25519PublicKey `json:"public_jwk"`
+	ValidatorUrls []string         `json:"validator_urls"`
 }
 
 type OperationalSignal struct {
@@ -5690,4 +5697,1196 @@ func (c *Client) UpsertUsageLimitPolicy(ctx context.Context, params UpsertUsageL
 		headers.Set("If-Match", string(*params.IfMatch))
 	}
 	return requestJSON[UsagePolicy](ctx, c, "PUT", "/usage-limit-policies", nil, headers, params.Body, true, []int{200}, options)
+}
+
+// OrganizationClient binds a validated organization UUID to one client without changing it.
+type OrganizationClient struct {
+	client *Client
+	id     UUID
+}
+
+func (c *Client) Organization(id UUID) (OrganizationClient, error) {
+	if !organizationUUID.MatchString(string(id)) {
+		return OrganizationClient{}, fmt.Errorf("invalid ukku organization UUID")
+	}
+	return OrganizationClient{c, id}, nil
+}
+
+type ActivationsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Activations() ActivationsResource { return ActivationsResource{s} }
+func (r ActivationsResource) List(ctx context.Context, p ListLicenseDeliveriesParams, options ...CallOptions) (LicenseDeliveryPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListLicenseDeliveries(ctx, p, boundOptions(options)...)
+}
+func (r ActivationsResource) Replace(ctx context.Context, id UUID, delivery UUID, change ReviewedChange, options ...CallOptions) (ReplacementDelivery, error) {
+	if change.revision == "" {
+		var zero ReplacementDelivery
+		return zero, fmt.Errorf("missing ukku change revision")
+	}
+	p := ReplaceLicenseDeliveryParams{ID: id, Delivery: delivery, IfMatch: change.revision, UkkuConfirm: change.confirmation, Body: change.audit}
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ReplaceLicenseDelivery(ctx, p, boundOptions(options)...)
+}
+func (r ActivationsResource) Revoke(ctx context.Context, id UUID, delivery UUID, change ReviewedChange, options ...CallOptions) (Delivery, error) {
+	if change.revision == "" {
+		var zero Delivery
+		return zero, fmt.Errorf("missing ukku change revision")
+	}
+	p := RevokeLicenseDeliveryParams{ID: id, Delivery: delivery, IfMatch: change.revision, UkkuConfirm: change.confirmation, Body: change.audit}
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RevokeLicenseDelivery(ctx, p, boundOptions(options)...)
+}
+
+type AnalyticsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Analytics() AnalyticsResource { return AnalyticsResource{s} }
+func (r AnalyticsResource) ExportValidationEvents(ctx context.Context, p ExportValidationEventsParams, options ...CallOptions) (Download[ValidationEventExport], error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ExportValidationEvents(ctx, p, boundOptions(options)...)
+}
+func (r AnalyticsResource) GetBreakdown(ctx context.Context, p GetAnalyticsBreakdownParams, options ...CallOptions) (AnalyticsBreakdown, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetAnalyticsBreakdown(ctx, p, boundOptions(options)...)
+}
+func (r AnalyticsResource) GetSummary(ctx context.Context, p GetAnalyticsSummaryParams, options ...CallOptions) (AnalyticsSummary, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetAnalyticsSummary(ctx, p, boundOptions(options)...)
+}
+func (r AnalyticsResource) GetOperationalReport(ctx context.Context, p GetOperationalReportParams, options ...CallOptions) (OperationalReport, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetOperationalReport(ctx, p, boundOptions(options)...)
+}
+func (r AnalyticsResource) GetProductReport(ctx context.Context, p GetProductReportParams, options ...CallOptions) (ProductReport, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetProductReport(ctx, p, boundOptions(options)...)
+}
+func (r AnalyticsResource) ListIntegrationHealth(ctx context.Context, p ListIntegrationHealthParams, options ...CallOptions) (IntegrationHealthList, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListIntegrationHealth(ctx, p, boundOptions(options)...)
+}
+func (r AnalyticsResource) ListValidationEvents(ctx context.Context, p ListValidationEventsParams, options ...CallOptions) (ValidationEventPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListValidationEvents(ctx, p, boundOptions(options)...)
+}
+func (r AnalyticsResource) ListValidationReasons(ctx context.Context, p ListValidationReasonsParams, options ...CallOptions) (DecisionReasonList, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListValidationReasons(ctx, p, boundOptions(options)...)
+}
+
+type AuditResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Audit() AuditResource { return AuditResource{s} }
+func (r AuditResource) Export(ctx context.Context, p ExportAuditEventsParams, options ...CallOptions) (Download[AuditExport], error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ExportAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r AuditResource) List(ctx context.Context, p ListAuditEventsParams, options ...CallOptions) (AuditPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r AuditResource) Iterate(ctx context.Context, p ListAuditEventsParams, options ...CallOptions) iter.Seq2[AuditEvent, error] {
+	return func(yield func(AuditEvent, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty AuditEvent
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+
+type ChangesResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Changes() ChangesResource { return ChangesResource{s} }
+func (r ChangesResource) Preview(ctx context.Context, p PreviewControlPlaneChangeParams, options ...CallOptions) (ChangePreview, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.PreviewControlPlaneChange(ctx, p, boundOptions(options)...)
+}
+
+type ChannelsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Channels() ChannelsResource { return ChannelsResource{s} }
+func (r ChannelsResource) Create(ctx context.Context, p CreateNotificationChannelParams, options ...CallOptions) (NotificationChannel, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.CreateNotificationChannel(ctx, p, boundOptions(options)...)
+}
+func (r ChannelsResource) Delete(ctx context.Context, p DeleteNotificationChannelParams, options ...CallOptions) error {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.DeleteNotificationChannel(ctx, p, boundOptions(options)...)
+}
+func (r ChannelsResource) List(ctx context.Context, p ListNotificationChannelsParams, options ...CallOptions) (NotificationChannelPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListNotificationChannels(ctx, p, boundOptions(options)...)
+}
+func (r ChannelsResource) Iterate(ctx context.Context, p ListNotificationChannelsParams, options ...CallOptions) iter.Seq2[NotificationChannel, error] {
+	return func(yield func(NotificationChannel, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty NotificationChannel
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r ChannelsResource) Update(ctx context.Context, p UpdateNotificationChannelParams, options ...CallOptions) (NotificationChannel, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.UpdateNotificationChannel(ctx, p, boundOptions(options)...)
+}
+
+type ConsumersResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Consumers() ConsumersResource { return ConsumersResource{s} }
+func (r ConsumersResource) Activate(ctx context.Context, p ActivateConsumerParams, options ...CallOptions) (Consumer, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ActivateConsumer(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) Create(ctx context.Context, p CreateConsumerParams, options ...CallOptions) (Consumer, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.CreateConsumer(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) Delete(ctx context.Context, p DeleteConsumerParams, options ...CallOptions) error {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.DeleteConsumer(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) Get(ctx context.Context, p GetConsumerParams, options ...CallOptions) (Consumer, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetConsumer(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) GrantAccess(ctx context.Context, p GrantConsumerAccessParams, options ...CallOptions) error {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GrantConsumerAccess(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) ListAuditEvents(ctx context.Context, p ListConsumerAuditEventsParams, options ...CallOptions) (AuditPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListConsumerAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) ListOperators(ctx context.Context, p ListConsumerOperatorsParams, options ...CallOptions) (AssignedOperatorList, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListConsumerOperators(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) List(ctx context.Context, p ListConsumersParams, options ...CallOptions) (ConsumerPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListConsumers(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) Iterate(ctx context.Context, p ListConsumersParams, options ...CallOptions) iter.Seq2[Consumer, error] {
+	return func(yield func(Consumer, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty Consumer
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r ConsumersResource) RevokeAccess(ctx context.Context, p RevokeConsumerAccessParams, options ...CallOptions) error {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RevokeConsumerAccess(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) Suspend(ctx context.Context, p SuspendConsumerParams, options ...CallOptions) (Consumer, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.SuspendConsumer(ctx, p, boundOptions(options)...)
+}
+func (r ConsumersResource) Update(ctx context.Context, p UpdateConsumerParams, options ...CallOptions) (Consumer, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.UpdateConsumer(ctx, p, boundOptions(options)...)
+}
+
+type ContractsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Contracts() ContractsResource { return ContractsResource{s} }
+func (r ContractsResource) Apply(ctx context.Context, p ApplyProductContractParams, options ...CallOptions) (ProductContractReview, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ApplyProductContract(ctx, p, boundOptions(options)...)
+}
+func (r ContractsResource) Dismiss(ctx context.Context, p DismissProductContractParams, options ...CallOptions) (ProductContractReview, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.DismissProductContract(ctx, p, boundOptions(options)...)
+}
+func (r ContractsResource) Get(ctx context.Context, p GetProductContractParams, options ...CallOptions) (ProductContractReview, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetProductContract(ctx, p, boundOptions(options)...)
+}
+func (r ContractsResource) ImportContract(ctx context.Context, p ImportProductContractParams, options ...CallOptions) (ProductContractReview, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ImportProductContract(ctx, p, boundOptions(options)...)
+}
+func (r ContractsResource) List(ctx context.Context, p ListProductContractsParams, options ...CallOptions) (ProductContractPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListProductContracts(ctx, p, boundOptions(options)...)
+}
+func (r ContractsResource) Preview(ctx context.Context, p PreviewProductContractParams, options ...CallOptions) (ProductContractReview, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.PreviewProductContract(ctx, p, boundOptions(options)...)
+}
+
+type DashboardResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Dashboard() DashboardResource { return DashboardResource{s} }
+func (r DashboardResource) GetOverview(ctx context.Context, options ...CallOptions) (DashboardOverview, error) {
+	var p GetDashboardOverviewParams
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetDashboardOverview(ctx, p, boundOptions(options)...)
+}
+
+type DeliveriesResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Deliveries() DeliveriesResource { return DeliveriesResource{s} }
+func (r DeliveriesResource) List(ctx context.Context, p ListNotificationDeliveriesParams, options ...CallOptions) (NotificationDeliveryPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListNotificationDeliveries(ctx, p, boundOptions(options)...)
+}
+func (r DeliveriesResource) Iterate(ctx context.Context, p ListNotificationDeliveriesParams, options ...CallOptions) iter.Seq2[NotificationDelivery, error] {
+	return func(yield func(NotificationDelivery, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty NotificationDelivery
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+
+type DeploymentsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Deployments() DeploymentsResource { return DeploymentsResource{s} }
+func (r DeploymentsResource) ExportOfflineSnapshot(ctx context.Context, p ExportOfflineSnapshotParams, options ...CallOptions) (Snapshot, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ExportOfflineSnapshot(ctx, p, boundOptions(options)...)
+}
+func (r DeploymentsResource) GetKeyIssuanceOptions(ctx context.Context, p GetKeyIssuanceOptionsParams, options ...CallOptions) (KeyIssuanceOptions, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetKeyIssuanceOptions(ctx, p, boundOptions(options)...)
+}
+func (r DeploymentsResource) Get(ctx context.Context, p GetLicenseLineageParams, options ...CallOptions) (LicenseLineage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetLicenseLineage(ctx, p, boundOptions(options)...)
+}
+func (r DeploymentsResource) ListEnrollmentKeys(ctx context.Context, p ListEnrollmentKeysParams, options ...CallOptions) (EnrollmentKeyPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListEnrollmentKeys(ctx, p, boundOptions(options)...)
+}
+func (r DeploymentsResource) ListAuditEvents(ctx context.Context, p ListLicenseLineageAuditEventsParams, options ...CallOptions) (AuditPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListLicenseLineageAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r DeploymentsResource) List(ctx context.Context, p ListLicenseLineagesParams, options ...CallOptions) (LicenseLineagePage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListLicenseLineages(ctx, p, boundOptions(options)...)
+}
+func (r DeploymentsResource) Iterate(ctx context.Context, p ListLicenseLineagesParams, options ...CallOptions) iter.Seq2[LicenseLineage, error] {
+	return func(yield func(LicenseLineage, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty LicenseLineage
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r DeploymentsResource) ListLicenseVersions(ctx context.Context, p ListLicenseVersionsParams, options ...CallOptions) (LicenseVersions, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListLicenseVersions(ctx, p, boundOptions(options)...)
+}
+func (r DeploymentsResource) ListOfflineSnapshots(ctx context.Context, p ListOfflineSnapshotsParams, options ...CallOptions) (OfflineSnapshotPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListOfflineSnapshots(ctx, p, boundOptions(options)...)
+}
+func (r DeploymentsResource) RotateEnrollmentKey(ctx context.Context, p RotateEnrollmentKeyParams, options ...CallOptions) (StagedLicense, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RotateEnrollmentKey(ctx, p, boundOptions(options)...)
+}
+
+type DiagnosticsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Diagnostics() DiagnosticsResource { return DiagnosticsResource{s} }
+func (r DiagnosticsResource) SimulateAuthorization(ctx context.Context, p SimulateAuthorizationParams, options ...CallOptions) (AuthorizationSimulation, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.SimulateAuthorization(ctx, p, boundOptions(options)...)
+}
+
+type ExportsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Exports() ExportsResource { return ExportsResource{s} }
+func (r ExportsResource) Download(ctx context.Context, p DownloadOrganizationExportParams, options ...CallOptions) (OrganizationExportPart, error) {
+	p.ID = r.scope.id
+	return r.scope.client.DownloadOrganizationExport(ctx, p, boundOptions(options)...)
+}
+func (r ExportsResource) Get(ctx context.Context, p GetOrganizationExportParams, options ...CallOptions) (OrganizationExport, error) {
+	p.ID = r.scope.id
+	return r.scope.client.GetOrganizationExport(ctx, p, boundOptions(options)...)
+}
+func (r ExportsResource) List(ctx context.Context, options ...CallOptions) (OrganizationExportList, error) {
+	var p ListOrganizationExportsParams
+	p.ID = r.scope.id
+	return r.scope.client.ListOrganizationExports(ctx, p, boundOptions(options)...)
+}
+func (r ExportsResource) Remove(ctx context.Context, p RemoveOrganizationExportParams, options ...CallOptions) error {
+	p.ID = r.scope.id
+	return r.scope.client.RemoveOrganizationExport(ctx, p, boundOptions(options)...)
+}
+func (r ExportsResource) Request(ctx context.Context, p RequestOrganizationExportParams, options ...CallOptions) (OrganizationExport, error) {
+	p.ID = r.scope.id
+	return r.scope.client.RequestOrganizationExport(ctx, p, boundOptions(options)...)
+}
+
+type IncidentsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Incidents() IncidentsResource { return IncidentsResource{s} }
+func (r IncidentsResource) Acknowledge(ctx context.Context, p AcknowledgeIncidentParams, options ...CallOptions) (Incident, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.AcknowledgeIncident(ctx, p, boundOptions(options)...)
+}
+func (r IncidentsResource) Create(ctx context.Context, p CreateIncidentParams, options ...CallOptions) (Incident, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.CreateIncident(ctx, p, boundOptions(options)...)
+}
+func (r IncidentsResource) Get(ctx context.Context, p GetIncidentParams, options ...CallOptions) (Incident, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetIncident(ctx, p, boundOptions(options)...)
+}
+func (r IncidentsResource) ListAuditEvents(ctx context.Context, p ListIncidentAuditEventsParams, options ...CallOptions) (AuditPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListIncidentAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r IncidentsResource) List(ctx context.Context, p ListIncidentsParams, options ...CallOptions) (IncidentPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListIncidents(ctx, p, boundOptions(options)...)
+}
+func (r IncidentsResource) Iterate(ctx context.Context, p ListIncidentsParams, options ...CallOptions) iter.Seq2[Incident, error] {
+	return func(yield func(Incident, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty Incident
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r IncidentsResource) Resolve(ctx context.Context, p ResolveIncidentParams, options ...CallOptions) (Incident, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ResolveIncident(ctx, p, boundOptions(options)...)
+}
+
+type InstancesResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Instances() InstancesResource { return InstancesResource{s} }
+func (r InstancesResource) List(ctx context.Context, p ListRuntimeInstancesParams, options ...CallOptions) (RuntimeInstancePage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListRuntimeInstances(ctx, p, boundOptions(options)...)
+}
+func (r InstancesResource) Revoke(ctx context.Context, id UUID, instanceID RuntimeInstanceID, change ReviewedChange, options ...CallOptions) (RuntimeInstance, error) {
+	if change.revision == "" {
+		var zero RuntimeInstance
+		return zero, fmt.Errorf("missing ukku change revision")
+	}
+	p := RevokeRuntimeInstanceParams{ID: id, InstanceID: instanceID, IfMatch: change.revision, UkkuConfirm: change.confirmation, Body: change.audit}
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RevokeRuntimeInstance(ctx, p, boundOptions(options)...)
+}
+
+type KeysResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Keys() KeysResource { return KeysResource{s} }
+func (r KeysResource) Activate(ctx context.Context, p ActivateAPIKeyParams, options ...CallOptions) (APIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ActivateAPIKey(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) CompleteRotation(ctx context.Context, p CompleteAPIKeyRotationParams, options ...CallOptions) (APIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.CompleteAPIKeyRotation(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Create(ctx context.Context, p CreateAPIKeyParams, options ...CallOptions) (IssuedAPIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.CreateAPIKey(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Expire(ctx context.Context, p ExpireAPIKeyParams, options ...CallOptions) (APIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ExpireAPIKey(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Get(ctx context.Context, p GetAPIKeyParams, options ...CallOptions) (APIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetAPIKey(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) GetConfiguration(ctx context.Context, p GetAPIKeyConfigurationParams, options ...CallOptions) (ScopedConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetAPIKeyConfiguration(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) GetEffectiveSettings(ctx context.Context, p GetAPIKeyEffectiveSettingsParams, options ...CallOptions) (KeyEffectiveConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetAPIKeyEffectiveSettings(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) GetIntegrationContract(ctx context.Context, p GetAPIKeyIntegrationContractParams, options ...CallOptions) (KeyIntegrationContract, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetAPIKeyIntegrationContract(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) GetOverrides(ctx context.Context, p GetAPIKeyOverridesParams, options ...CallOptions) (ScopedConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetAPIKeyOverrides(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) GetRotation(ctx context.Context, p GetAPIKeyRotationParams, options ...CallOptions) (KeyRotationReport, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetAPIKeyRotation(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) GetIPRestrictions(ctx context.Context, p GetIPRestrictionsParams, options ...CallOptions) (IPPolicy, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetIPRestrictions(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) ListAuditEvents(ctx context.Context, p ListAPIKeyAuditEventsParams, options ...CallOptions) (AuditPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListAPIKeyAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) List(ctx context.Context, p ListAPIKeysParams, options ...CallOptions) (APIKeyPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListAPIKeys(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Iterate(ctx context.Context, p ListAPIKeysParams, options ...CallOptions) iter.Seq2[APIKey, error] {
+	return func(yield func(APIKey, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty APIKey
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r KeysResource) ReplaceOverrides(ctx context.Context, p ReplaceAPIKeyOverridesParams, options ...CallOptions) (ScopedConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ReplaceAPIKeyOverrides(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) ReplaceIPRestrictions(ctx context.Context, p ReplaceIPRestrictionsParams, options ...CallOptions) (IPPolicy, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ReplaceIPRestrictions(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) RevealConfigValue(ctx context.Context, p RevealAPIKeyConfigValueParams, options ...CallOptions) (ConfigurationEntry, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RevealAPIKeyConfigValue(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Revoke(ctx context.Context, p RevokeAPIKeyParams, options ...CallOptions) (APIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RevokeAPIKey(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Rotate(ctx context.Context, p RotateAPIKeyParams, options ...CallOptions) (IssuedAPIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RotateAPIKey(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Suspend(ctx context.Context, p SuspendAPIKeyParams, options ...CallOptions) (APIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.SuspendAPIKey(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Troubleshoot(ctx context.Context, p TroubleshootAPIKeyParams, options ...CallOptions) (TroubleshootingReport, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.TroubleshootAPIKey(ctx, p, boundOptions(options)...)
+}
+func (r KeysResource) Update(ctx context.Context, p UpdateAPIKeyParams, options ...CallOptions) (APIKey, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.UpdateAPIKey(ctx, p, boundOptions(options)...)
+}
+
+type LicensesResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Licenses() LicensesResource { return LicensesResource{s} }
+func (r LicensesResource) Get(ctx context.Context, p GetLicenseParams, options ...CallOptions) (License, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetLicense(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) GetConfiguration(ctx context.Context, p GetLicenseConfigurationParams, options ...CallOptions) (ScopedConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetLicenseConfiguration(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) GetOverrides(ctx context.Context, p GetLicenseOverridesParams, options ...CallOptions) (ScopedConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetLicenseOverrides(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) List(ctx context.Context, p ListLicensesParams, options ...CallOptions) (LicensePage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListLicenses(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) Iterate(ctx context.Context, p ListLicensesParams, options ...CallOptions) iter.Seq2[License, error] {
+	return func(yield func(License, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty License
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r LicensesResource) Renew(ctx context.Context, p RenewLicenseParams, options ...CallOptions) (StagedLicense, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RenewLicense(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) ReplaceOverrides(ctx context.Context, p ReplaceLicenseOverridesParams, options ...CallOptions) (ScopedConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ReplaceLicenseOverrides(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) RevealConfigValue(ctx context.Context, p RevealLicenseConfigValueParams, options ...CallOptions) (ConfigurationEntry, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RevealLicenseConfigValue(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) Revoke(ctx context.Context, id UUID, change ReviewedChange, options ...CallOptions) (LicenseLineage, error) {
+	if change.revision == "" {
+		var zero LicenseLineage
+		return zero, fmt.Errorf("missing ukku change revision")
+	}
+	p := RevokeLicenseLineageParams{ID: id, IfMatch: change.revision, UkkuConfirm: change.confirmation, Body: change.audit}
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RevokeLicenseLineage(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) Create(ctx context.Context, p StageLicenseParams, options ...CallOptions) (StagedLicense, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.StageLicense(ctx, p, boundOptions(options)...)
+}
+func (r LicensesResource) Troubleshoot(ctx context.Context, p TroubleshootLicenseParams, options ...CallOptions) (TroubleshootingReport, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.TroubleshootLicense(ctx, p, boundOptions(options)...)
+}
+
+type MembersResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Members() MembersResource { return MembersResource{s} }
+func (r MembersResource) List(ctx context.Context, options ...CallOptions) (OrganizationMembershipList, error) {
+	var p ListOrganizationMembersParams
+	p.ID = r.scope.id
+	return r.scope.client.ListOrganizationMembers(ctx, p, boundOptions(options)...)
+}
+
+type OfflineResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Offline() OfflineResource { return OfflineResource{s} }
+func (r OfflineResource) Export(ctx context.Context, p ExportOfflineStateOwnershipParams, options ...CallOptions) (OfflineOwnershipArtifact, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ExportOfflineStateOwnership(ctx, p, boundOptions(options)...)
+}
+
+type OperatorsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Operators() OperatorsResource { return OperatorsResource{s} }
+func (r OperatorsResource) ClearConsumerAccess(ctx context.Context, p ClearOperatorConsumerAccessParams, options ...CallOptions) error {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ClearOperatorConsumerAccess(ctx, p, boundOptions(options)...)
+}
+func (r OperatorsResource) ExportAuditEvents(ctx context.Context, p ExportOperatorAuditEventsParams, options ...CallOptions) (Download[AuditExport], error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ExportOperatorAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r OperatorsResource) Get(ctx context.Context, p GetOperatorParams, options ...CallOptions) (Operator, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetOperator(ctx, p, boundOptions(options)...)
+}
+func (r OperatorsResource) ListAuditEvents(ctx context.Context, p ListOperatorAuditEventsParams, options ...CallOptions) (AuditPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListOperatorAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r OperatorsResource) ListConsumers(ctx context.Context, p ListOperatorConsumersParams, options ...CallOptions) (OperatorConsumerPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListOperatorConsumers(ctx, p, boundOptions(options)...)
+}
+func (r OperatorsResource) List(ctx context.Context, p ListOperatorsParams, options ...CallOptions) (OperatorPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListOperators(ctx, p, boundOptions(options)...)
+}
+func (r OperatorsResource) Iterate(ctx context.Context, p ListOperatorsParams, options ...CallOptions) iter.Seq2[Operator, error] {
+	return func(yield func(Operator, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty Operator
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+
+type ProductsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Products() ProductsResource { return ProductsResource{s} }
+func (r ProductsResource) Create(ctx context.Context, p CreateProductParams, options ...CallOptions) (Product, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.CreateProduct(ctx, p, boundOptions(options)...)
+}
+func (r ProductsResource) Delete(ctx context.Context, p DeleteProductParams, options ...CallOptions) error {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.DeleteProduct(ctx, p, boundOptions(options)...)
+}
+func (r ProductsResource) Get(ctx context.Context, p GetProductParams, options ...CallOptions) (Product, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetProduct(ctx, p, boundOptions(options)...)
+}
+func (r ProductsResource) GetConfiguration(ctx context.Context, p GetProductConfigurationParams, options ...CallOptions) (ProductConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.GetProductConfiguration(ctx, p, boundOptions(options)...)
+}
+func (r ProductsResource) ListAuditEvents(ctx context.Context, p ListProductAuditEventsParams, options ...CallOptions) (AuditPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListProductAuditEvents(ctx, p, boundOptions(options)...)
+}
+func (r ProductsResource) List(ctx context.Context, p ListProductsParams, options ...CallOptions) (ProductPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListProducts(ctx, p, boundOptions(options)...)
+}
+func (r ProductsResource) Iterate(ctx context.Context, p ListProductsParams, options ...CallOptions) iter.Seq2[Product, error] {
+	return func(yield func(Product, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty Product
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r ProductsResource) ReplaceConfiguration(ctx context.Context, p ReplaceProductConfigurationParams, options ...CallOptions) (ProductConfiguration, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ReplaceProductConfiguration(ctx, p, boundOptions(options)...)
+}
+func (r ProductsResource) RevealConfigValue(ctx context.Context, p RevealProductConfigValueParams, options ...CallOptions) (ConfigurationEntry, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.RevealProductConfigValue(ctx, p, boundOptions(options)...)
+}
+func (r ProductsResource) Update(ctx context.Context, p UpdateProductParams, options ...CallOptions) (Product, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.UpdateProduct(ctx, p, boundOptions(options)...)
+}
+
+type RateLimitsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) RateLimits() RateLimitsResource { return RateLimitsResource{s} }
+func (r RateLimitsResource) Delete(ctx context.Context, p DeleteRateLimitPolicyParams, options ...CallOptions) error {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.DeleteRateLimitPolicy(ctx, p, boundOptions(options)...)
+}
+func (r RateLimitsResource) List(ctx context.Context, p ListRateLimitPoliciesParams, options ...CallOptions) (RatePolicyPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListRateLimitPolicies(ctx, p, boundOptions(options)...)
+}
+func (r RateLimitsResource) Iterate(ctx context.Context, p ListRateLimitPoliciesParams, options ...CallOptions) iter.Seq2[RatePolicy, error] {
+	return func(yield func(RatePolicy, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty RatePolicy
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r RateLimitsResource) Upsert(ctx context.Context, p UpsertRateLimitPolicyParams, options ...CallOptions) (RatePolicy, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.UpsertRateLimitPolicy(ctx, p, boundOptions(options)...)
+}
+
+type RulesResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Rules() RulesResource { return RulesResource{s} }
+func (r RulesResource) Create(ctx context.Context, p CreateNotificationRuleParams, options ...CallOptions) (NotificationRule, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.CreateNotificationRule(ctx, p, boundOptions(options)...)
+}
+func (r RulesResource) Delete(ctx context.Context, p DeleteNotificationRuleParams, options ...CallOptions) error {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.DeleteNotificationRule(ctx, p, boundOptions(options)...)
+}
+func (r RulesResource) List(ctx context.Context, p ListNotificationRulesParams, options ...CallOptions) (NotificationRulePage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListNotificationRules(ctx, p, boundOptions(options)...)
+}
+func (r RulesResource) Iterate(ctx context.Context, p ListNotificationRulesParams, options ...CallOptions) iter.Seq2[NotificationRule, error] {
+	return func(yield func(NotificationRule, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty NotificationRule
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r RulesResource) Update(ctx context.Context, p UpdateNotificationRuleParams, options ...CallOptions) (NotificationRule, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.UpdateNotificationRule(ctx, p, boundOptions(options)...)
+}
+
+type SettingsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Settings() SettingsResource { return SettingsResource{s} }
+func (r SettingsResource) ChangeLifecycle(ctx context.Context, p ChangeOrganizationLifecycleParams, options ...CallOptions) (Organization, error) {
+	p.ID = r.scope.id
+	return r.scope.client.ChangeOrganizationLifecycle(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) ChangeMember(ctx context.Context, p ChangeOrganizationMemberParams, options ...CallOptions) (OrganizationMembership, error) {
+	p.ID = r.scope.id
+	return r.scope.client.ChangeOrganizationMember(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) ChangeMigration(ctx context.Context, p ChangeOrganizationMigrationParams, options ...CallOptions) (OrganizationMigration, error) {
+	p.ID = r.scope.id
+	return r.scope.client.ChangeOrganizationMigration(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) Get(ctx context.Context, options ...CallOptions) (Organization, error) {
+	var p GetOrganizationParams
+	p.ID = r.scope.id
+	return r.scope.client.GetOrganization(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) GetMigration(ctx context.Context, options ...CallOptions) (OrganizationMigration, error) {
+	var p GetOrganizationMigrationParams
+	p.ID = r.scope.id
+	return r.scope.client.GetOrganizationMigration(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) InviteMember(ctx context.Context, p InviteOrganizationMemberParams, options ...CallOptions) (OrganizationInvitation, error) {
+	p.ID = r.scope.id
+	return r.scope.client.InviteOrganizationMember(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) IssueServiceCredential(ctx context.Context, p IssueOrganizationServiceCredentialParams, options ...CallOptions) (OrganizationServiceCredential, error) {
+	p.ID = r.scope.id
+	return r.scope.client.IssueOrganizationServiceCredential(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) ListBillingPeriods(ctx context.Context, options ...CallOptions) (BillingPeriodList, error) {
+	var p ListOrganizationBillingPeriodsParams
+	p.ID = r.scope.id
+	return r.scope.client.ListOrganizationBillingPeriods(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) ListInvitations(ctx context.Context, options ...CallOptions) (OrganizationInvitationList, error) {
+	var p ListOrganizationInvitationsParams
+	p.ID = r.scope.id
+	return r.scope.client.ListOrganizationInvitations(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) ListServiceCredentials(ctx context.Context, options ...CallOptions) (OrganizationServiceCredentialList, error) {
+	var p ListOrganizationServiceCredentialsParams
+	p.ID = r.scope.id
+	return r.scope.client.ListOrganizationServiceCredentials(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) RevokeInvitation(ctx context.Context, p RevokeOrganizationInvitationParams, options ...CallOptions) error {
+	p.ID = r.scope.id
+	return r.scope.client.RevokeOrganizationInvitation(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) RevokeServiceCredential(ctx context.Context, p RevokeOrganizationServiceCredentialParams, options ...CallOptions) error {
+	p.ID = r.scope.id
+	return r.scope.client.RevokeOrganizationServiceCredential(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) TransferOwnership(ctx context.Context, p TransferOrganizationOwnershipParams, options ...CallOptions) error {
+	p.ID = r.scope.id
+	return r.scope.client.TransferOrganizationOwnership(ctx, p, boundOptions(options)...)
+}
+func (r SettingsResource) Update(ctx context.Context, p UpdateOrganizationParams, options ...CallOptions) (Organization, error) {
+	p.ID = r.scope.id
+	return r.scope.client.UpdateOrganization(ctx, p, boundOptions(options)...)
+}
+
+type SignalsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Signals() SignalsResource { return SignalsResource{s} }
+func (r SignalsResource) List(ctx context.Context, p ListOperationalSignalsParams, options ...CallOptions) (SignalPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListOperationalSignals(ctx, p, boundOptions(options)...)
+}
+func (r SignalsResource) Iterate(ctx context.Context, p ListOperationalSignalsParams, options ...CallOptions) iter.Seq2[OperationalSignal, error] {
+	return func(yield func(OperationalSignal, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty OperationalSignal
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+
+type UsageResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) Usage() UsageResource { return UsageResource{s} }
+func (r UsageResource) Export(ctx context.Context, p ExportUsageAggregatesParams, options ...CallOptions) (Download[UsageAggregateExport], error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ExportUsageAggregates(ctx, p, boundOptions(options)...)
+}
+func (r UsageResource) Get(ctx context.Context, p GetOrganizationUsageParams, options ...CallOptions) (OrganizationUsage, error) {
+	p.ID = r.scope.id
+	return r.scope.client.GetOrganizationUsage(ctx, p, boundOptions(options)...)
+}
+func (r UsageResource) List(ctx context.Context, p ListUsageAggregatesParams, options ...CallOptions) (UsageAggregatePage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListUsageAggregates(ctx, p, boundOptions(options)...)
+}
+func (r UsageResource) Iterate(ctx context.Context, p ListUsageAggregatesParams, options ...CallOptions) iter.Seq2[UsageAggregate, error] {
+	return func(yield func(UsageAggregate, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty UsageAggregate
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+
+type UsageLimitsResource struct{ scope OrganizationClient }
+
+func (s OrganizationClient) UsageLimits() UsageLimitsResource { return UsageLimitsResource{s} }
+func (r UsageLimitsResource) Delete(ctx context.Context, id UUID, change ReviewedChange, options ...CallOptions) error {
+	if change.revision == "" {
+		return fmt.Errorf("missing ukku change revision")
+	}
+	p := DeleteUsageLimitPolicyParams{ID: id, IfMatch: change.revision, UkkuConfirm: change.confirmation, Body: change.audit}
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.DeleteUsageLimitPolicy(ctx, p, boundOptions(options)...)
+}
+func (r UsageLimitsResource) List(ctx context.Context, p ListUsageLimitPoliciesParams, options ...CallOptions) (UsagePolicyPage, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.ListUsageLimitPolicies(ctx, p, boundOptions(options)...)
+}
+func (r UsageLimitsResource) Iterate(ctx context.Context, p ListUsageLimitPoliciesParams, options ...CallOptions) iter.Seq2[UsagePolicy, error] {
+	return func(yield func(UsagePolicy, error) bool) {
+		var offset int64
+		if p.Offset != nil {
+			offset = *p.Offset
+		}
+		for {
+			p.Offset = &offset
+			page, err := r.List(ctx, p, options...)
+			if err == nil && (page.Offset != offset || offset < 0) {
+				err = fmt.Errorf("invalid ukku page")
+			}
+			if err != nil {
+				var empty UsagePolicy
+				yield(empty, err)
+				return
+			}
+			for _, item := range page.Items {
+				if !yield(item, nil) {
+					return
+				}
+			}
+			offset += int64(len(page.Items))
+			if len(page.Items) == 0 || offset >= page.TotalCount {
+				return
+			}
+		}
+	}
+}
+func (r UsageLimitsResource) Upsert(ctx context.Context, p UpsertUsageLimitPolicyParams, options ...CallOptions) (UsagePolicy, error) {
+	p.UkkuOrganization = r.scope.id
+	return r.scope.client.UpsertUsageLimitPolicy(ctx, p, boundOptions(options)...)
+}
+
+type AccountResource struct{ client *Client }
+
+func (c *Client) Account() AccountResource { return AccountResource{c} }
+func (r AccountResource) ReadCurrentOperator(ctx context.Context, options ...CallOptions) (CurrentOperator, error) {
+	return r.client.ReadCurrentOperator(ctx, boundOptions(options)...)
+}
+func (r AccountResource) RecordDashboardSession(ctx context.Context, p RecordDashboardSessionParams, options ...CallOptions) error {
+	return r.client.RecordDashboardSession(ctx, p, boundOptions(options)...)
+}
+
+type AuthResource struct{ client *Client }
+
+func (c *Client) Auth() AuthResource { return AuthResource{c} }
+func (r AuthResource) BeginPasskeyLogin(ctx context.Context, options ...CallOptions) (PasskeyOptions, error) {
+	return r.client.BeginPasskeyLogin(ctx, boundOptions(options)...)
+}
+func (r AuthResource) BeginPasskeyRegistration(ctx context.Context, options ...CallOptions) (PasskeyOptions, error) {
+	return r.client.BeginPasskeyRegistration(ctx, boundOptions(options)...)
+}
+func (r AuthResource) BeginPasskeyVerification(ctx context.Context, options ...CallOptions) (PasskeyOptions, error) {
+	return r.client.BeginPasskeyVerification(ctx, boundOptions(options)...)
+}
+func (r AuthResource) FinishPasskeyLogin(ctx context.Context, p FinishPasskeyLoginParams, options ...CallOptions) (BrowserOperatorSession, error) {
+	return r.client.FinishPasskeyLogin(ctx, p, boundOptions(options)...)
+}
+func (r AuthResource) FinishPasskeyVerification(ctx context.Context, p FinishPasskeyVerificationParams, options ...CallOptions) (FinishPasskeyVerificationResult, error) {
+	return r.client.FinishPasskeyVerification(ctx, p, boundOptions(options)...)
+}
+func (r AuthResource) ListPasskeys(ctx context.Context, options ...CallOptions) (PasskeyList, error) {
+	return r.client.ListPasskeys(ctx, boundOptions(options)...)
+}
+func (r AuthResource) LoginOperator(ctx context.Context, p LoginOperatorParams, options ...CallOptions) (LoginOperatorResult, error) {
+	return r.client.LoginOperator(ctx, p, boundOptions(options)...)
+}
+func (r AuthResource) LogoutOperator(ctx context.Context, options ...CallOptions) error {
+	return r.client.LogoutOperator(ctx, boundOptions(options)...)
+}
+func (r AuthResource) RegisterPasskey(ctx context.Context, p RegisterPasskeyParams, options ...CallOptions) error {
+	return r.client.RegisterPasskey(ctx, p, boundOptions(options)...)
+}
+func (r AuthResource) RemovePasskey(ctx context.Context, p RemovePasskeyParams, options ...CallOptions) error {
+	return r.client.RemovePasskey(ctx, p, boundOptions(options)...)
+}
+
+type InvitationsResource struct{ client *Client }
+
+func (c *Client) Invitations() InvitationsResource { return InvitationsResource{c} }
+func (r InvitationsResource) Accept(ctx context.Context, p AcceptOrganizationInvitationParams, options ...CallOptions) (Organization, error) {
+	return r.client.AcceptOrganizationInvitation(ctx, p, boundOptions(options)...)
+}
+func (r InvitationsResource) RegisterInvitedOperator(ctx context.Context, p RegisterInvitedOperatorParams, options ...CallOptions) (Organization, error) {
+	return r.client.RegisterInvitedOperator(ctx, p, boundOptions(options)...)
+}
+
+type OrganizationsResource struct{ client *Client }
+
+func (c *Client) Organizations() OrganizationsResource { return OrganizationsResource{c} }
+func (r OrganizationsResource) Create(ctx context.Context, p CreateOrganizationParams, options ...CallOptions) (Organization, error) {
+	return r.client.CreateOrganization(ctx, p, boundOptions(options)...)
+}
+func (r OrganizationsResource) List(ctx context.Context, options ...CallOptions) (OrganizationList, error) {
+	return r.client.ListOrganizations(ctx, boundOptions(options)...)
 }

@@ -1,61 +1,121 @@
+using System.Net;
 using Ukku.Runtime;
 
-// Populate from the authenticated session, approved server state and single headers.
-// Reject duplicate X-API-Key, Origin and X-Export-Token headers at the HTTPS boundary.
-record Approval(string Owner, string Consumer, string ExportId);
-record Request(string Method, string Path, string User, string Key, string Origin,
-    string Peer, string? Token, Approval? Approved);
-record Result(bool Valid, string Reason, string? Token = null, long? Retry = null)
+// The application saves these values only after checking the user's access.
+// A single SKU keeps the approved selection immutable in this example.
+internal sealed record SavedExport(
+    string Id, string Owner, string Consumer, string Sku, string ApiKey, string Origin, IPAddress Address);
+
+internal sealed record ExportRequest(
+    string Id, string User, string Consumer, string ApiKey, string Origin, IPAddress Address);
+
+internal sealed record ExportResponse(int Status, string? Token = null)
 {
-    public override string ToString() => Reason;
-}
-sealed class Reply(int status, string? token = null, long? retry = null)
-{
-    public int Status => status;
-    public string? Token => token;
-    public long? RetryAfter => retry;
     public string CacheControl => "no-store";
 }
 
-static class Exports
+internal interface IApprovals
 {
-    internal static Task<Reply> Handle(Request request, RuntimeClient client, Action<string> enqueueOnce) =>
-        Process(request, async input =>
-        {
-            var decision = await client.ValidateAsync(input);
-            return new Result(decision.Valid, decision.Reason, decision.AuthorizationToken, decision.RetryAfterSeconds);
-        }, enqueueOnce);
+    Task<string> IssueAsync(Check input, string id);
+    Task RedeemAsync(Check input, string id, string token);
+}
 
-    internal static async Task<Reply> Process(Request request, Func<ValidationRequest, Task<Result>> validate,
-        Action<string> enqueueOnce)
+internal sealed class UkkuApprovals(RuntimeClient client) : IApprovals
+{
+    public async Task<string> IssueAsync(Check input, string id)
     {
-        var issuing = request.Path == "/exports/authorize";
-        if (request.Method != "POST" || !issuing && request.Path != "/exports") return new(404);
-        if (string.IsNullOrWhiteSpace(request.User) || string.IsNullOrWhiteSpace(request.Key)) return new(401);
-        var job = request.Approved;
-        if (job == null || job.Owner != request.User || string.IsNullOrWhiteSpace(job.Consumer) ||
-            string.IsNullOrWhiteSpace(job.ExportId) || string.IsNullOrWhiteSpace(request.Origin) ||
-            request.Origin == "null" || string.IsNullOrWhiteSpace(request.Peer) ||
-            !issuing && string.IsNullOrWhiteSpace(request.Token)) return new(403);
+        var approval = await client.IssueAuthorizationAsync(input, id, 60);
+        return approval.Token;
+    }
+
+    public async Task RedeemAsync(Check input, string id, string token)
+    {
+        await client.RedeemAuthorizationAsync(input, id, token);
+    }
+}
+
+internal sealed class ExportHandlers(IApprovals approvals, IEnumerable<SavedExport> saved)
+{
+    private readonly Dictionary<string, SavedExport> exports = saved.ToDictionary(row => row.Id);
+    private readonly Dictionary<string, long> lastAttempt = new();
+    private readonly HashSet<string> pending = new();
+    private readonly Dictionary<string, string> jobs = new();
+    private readonly Lock gate = new();
+
+    public string? QueuedSku(string id)
+    {
+        lock (gate) return jobs.GetValueOrDefault(id);
+    }
+
+    private SavedExport? Lookup(ExportRequest request)
+    {
+        if (!exports.TryGetValue(request.Id, out var item) ||
+            string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.Owner) ||
+            string.IsNullOrWhiteSpace(item.Consumer) || string.IsNullOrWhiteSpace(item.ApiKey) ||
+            string.IsNullOrWhiteSpace(item.Origin) || item.Address is null ||
+            request.User != item.Owner || request.Consumer != item.Consumer ||
+            request.ApiKey != item.ApiKey || request.Origin != item.Origin ||
+            !item.Address.Equals(request.Address)) return null;
+
+        return item;
+    }
+
+    private static Check Context(ExportRequest request) => new()
+    {
+        ApiKey = request.ApiKey,
+        Scope = "exports:create",
+        Origin = request.Origin,
+        ClientIp = request.Address.ToString(),
+        ConsumerId = request.Consumer
+    };
+
+    // POST /exports/authorize
+    public async Task<ExportResponse> AuthorizeAsync(ExportRequest request)
+    {
+        if (Lookup(request) is not { } item) return new(403);
+        lock (gate)
+        {
+            if (pending.Contains(item.Id) || jobs.ContainsKey(item.Id)) return new(409);
+            var now = Environment.TickCount64;
+            if (lastAttempt.TryGetValue(item.Owner, out var last) && now - last < 60_000)
+                return new(429);
+            lastAttempt[item.Owner] = now;
+        }
+
         try
         {
-            var decision = await validate(new ValidationRequest
-            {
-                ApiKey = request.Key, Scope = "exports:create",
-                KeyKind = ValidationRequestKeyKind.Publishable,
-                ConsumerId = job.Consumer, OperationId = job.ExportId,
-                Origin = request.Origin, ClientIp = request.Peer,
-                IssueAuthorizationSeconds = issuing ? 60 : null,
-                AuthorizationToken = issuing ? null : request.Token
-            });
-            if (decision.Reason is "rate_limited" or "ip_rate_limited") return new(429, retry: decision.Retry);
-            if (issuing)
-                return !decision.Valid && decision.Reason == "authorization_issued" && !string.IsNullOrWhiteSpace(decision.Token)
-                    ? new(200, decision.Token) : new(403);
-            if (!decision.Valid) return new(403);
-            enqueueOnce(job.ExportId);
+            var token = await approvals.IssueAsync(Context(request), item.Id);
+            return string.IsNullOrWhiteSpace(token) ? new(403) : new(200, token);
+        }
+        catch (Exception)
+        {
+            return new(403);
+        }
+    }
+
+    // POST /exports. Reserve before the await so only one redemption is in flight.
+    public async Task<ExportResponse> ExportAsync(ExportRequest request, string? token)
+    {
+        if (Lookup(request) is not { } item) return new(403);
+        if (string.IsNullOrWhiteSpace(token)) return new(400);
+        lock (gate)
+        {
+            if (jobs.ContainsKey(item.Id) || !pending.Add(item.Id)) return new(409);
+        }
+
+        try
+        {
+            await approvals.RedeemAsync(Context(request), item.Id, token);
+            lock (gate) jobs.Add(item.Id, item.Sku);
             return new(202);
         }
-        catch (Exception) { return new(503); }
+        catch (Exception)
+        {
+            return new(403);
+        }
+        finally
+        {
+            lock (gate) pending.Remove(item.Id);
+        }
     }
 }

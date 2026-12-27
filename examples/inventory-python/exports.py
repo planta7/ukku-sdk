@@ -1,87 +1,120 @@
-"""One-time approval for an export requested by a signed-in user."""
+"""Framework-independent handlers for an authenticated HTTPS application."""
 
-from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler
-import json
-from typing import Protocol
+from dataclasses import dataclass, field
+from threading import Lock
+from time import monotonic
+from uuid import uuid4
 
-from ukku_runtime import RuntimeClient
+from ukku_runtime import AccessDeniedError
 
 
 @dataclass(frozen=True)
-class ApprovedExport:
-    id: str
-    owner_id: str
-    consumer_id: str
+class Session:
+    user: str
+    consumer: str
 
 
-class ExportApp(Protocol):
-    def authenticate(self, request: BaseHTTPRequestHandler) -> str | None: ...
-    def approved_export(self, user_id: str) -> ApprovedExport | None: ...
-    def enqueue_once(self, operation_id: str) -> None: ...
+@dataclass(frozen=True)
+class Request:
+    session: Session  # Resolved by the application.
+    export_id: str
+    key: str  # X-API-Key
+    origin: str
+    ip: str  # Socket peer or verified proxy result.
 
 
-def export_handler(client: RuntimeClient, app: ExportApp):
-    class ExportHandler(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
+@dataclass(frozen=True)
+class Reply:
+    status: int
+    headers: dict[str, str] = field(default_factory=dict)
+    token: str = field(default="", repr=False)
 
-        def single_header(self, name):
-            values = self.headers.get_all(name, [])
-            return values[0] if len(values) == 1 else None
 
-        def do_POST(self):
-            if self.path not in ("/exports/authorize", "/exports"):
-                return self.reply(404)
-            issuing = self.path == "/exports/authorize"
-            try:
-                user = app.authenticate(self)
-                key = self.single_header("X-API-Key")
-                if not user or not key:
-                    return self.reply(401)
-                job = app.approved_export(user)
-                if not job or job.owner_id != user or not job.id or not job.consumer_id:
-                    return self.reply(403)
-                origin = self.single_header("Origin")
-                if not origin or origin == "null":
-                    return self.reply(403)
+@dataclass
+class Selection:
+    owner: Session
+    skus: tuple[str, ...]
+    lock: Lock = field(default_factory=Lock)
+    queued: bool = False
 
-                if issuing:
-                    options = {"issue_authorization_seconds": 60}
-                else:
-                    token = self.single_header("X-Export-Token")
-                    if not token:
-                        return self.reply(403)
-                    options = {"authorization_token": token}
 
-                decision = client.validate(
-                    key, key_kind="publishable", scope="exports:create",
-                    origin=origin, client_ip=self.client_address[0],
-                    consumer_id=job.consumer_id, operation_id=job.id, **options,
-                )
-                if decision.reason in ("ip_rate_limited", "rate_limited"):
-                    return self.reply(429, retry=decision.retry_after_seconds)
-                if issuing:
-                    if decision.valid or decision.reason != "authorization_issued" or not decision.authorization_token:
-                        return self.reply(403)
-                    return self.reply(200, token=decision.authorization_token)
-                if not decision.valid:
-                    return self.reply(403)
-                app.enqueue_once(job.id)
-            except Exception:
-                return self.reply(503)
-            self.reply(202)
+def approve(client, request, token):
+    context = dict(
+        operation_id=request.export_id,
+        origin=request.origin,
+        client_ip=request.ip,
+        consumer_id=request.session.consumer,
+    )
+    if token is None:
+        approval = client.authorizations.issue(
+            request.key, "exports:create", expires_in=60, **context
+        )
+        if not approval.token.strip():
+            return Reply(503)
+        return Reply(200, {"Cache-Control": "no-store"}, approval.token)
+    client.authorizations.redeem(request.key, "exports:create", token=token, **context)
+    return Reply(202)
 
-        def reply(self, status, *, token=None, retry=None):
-            body = json.dumps({"token": token}).encode() if token else b""
-            self.send_response(status)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            if token:
-                self.send_header("Content-Type", "application/json")
-            if retry is not None:
-                self.send_header("Retry-After", str(retry))
-            self.end_headers()
-            self.wfile.write(body)
 
-    return ExportHandler
+class Exports:
+    def __init__(self, client):
+        self._client = client
+        self._records = {}
+        self._last_issue = {}
+        self._lock = Lock()
+
+    def save(self, owner: Session, skus: list[str]) -> str:
+        """Save the authorized selection after the application's own checks."""
+        export_id = str(uuid4())
+        with self._lock:
+            self._records[export_id] = Selection(owner, tuple(skus))
+        return export_id
+
+    def authorize(self, request: Request) -> Reply:
+        """POST /exports/authorize"""
+        return self._handle(request, None)
+
+    def submit(self, request: Request, token: str) -> Reply:
+        """POST /exports with X-Export-Token"""
+        if not token or not token.strip():
+            return Reply(401)
+        return self._handle(request, token)
+
+    def _handle(self, request, token):
+        if not request.session.user or not request.key:
+            return Reply(401)
+        with self._lock:
+            record = self._records.get(request.export_id)
+            if (
+                not record
+                or record.owner != request.session
+                or not request.session.consumer
+                or not request.origin
+                or request.origin == "null"
+                or not request.ip
+            ):
+                return Reply(403)
+            if not record.lock.acquire(blocking=False):
+                return Reply(409)
+        try:
+            if record.queued:
+                return Reply(409)
+            if token is None:
+                user = request.session.user
+                with self._lock:
+                    now = monotonic()
+                    if user in self._last_issue and now - self._last_issue[user] < 60:
+                        return Reply(429)
+                    self._last_issue[user] = now
+            reply = approve(self._client, request, token)
+            # The worker reads the original SKUs from this in-memory queue.
+            if reply.status == 202:
+                record.queued = True
+            return reply
+        except AccessDeniedError as error:
+            limited = error.decision.reason in {"ip_rate_limited", "rate_limited"}
+            return Reply(429 if limited else 403)
+        except Exception:
+            return Reply(503)
+        finally:
+            record.lock.release()

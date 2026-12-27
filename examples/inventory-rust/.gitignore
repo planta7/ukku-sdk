@@ -1,1 +1,6 @@
-target/
+/target/
+.ukku-state/
+ukku.json
+license.json
+*.key
+*.pem

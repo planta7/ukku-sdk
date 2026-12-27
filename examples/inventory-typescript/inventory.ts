@@ -1,54 +1,79 @@
-import { createServer } from 'node:http'
+import type { RequestListener } from "node:http";
 
-type Validate = (request: {
-  apiKey: string
-  scope: string
-  keyKind: 'secret' | 'publishable'
-  origin?: string
-  clientIP?: string
-}) => Promise<{
-  valid: boolean
-  reason?: string
-  rateLimit?: string
-  retryAfterSeconds?: number
-}>
+type Decision = {
+  allowed: boolean;
+  reason?: string | null;
+  retryAfterSeconds?: number | null;
+};
 
-function readInventory() {
-  return [{ sku: 'pen', quantity: 24 }]
+type Checks = {
+  check(key: string, scope: string): Promise<Decision>;
+  publishable: {
+    check(key: string, scope: string, context: { origin?: string; clientIp: string }): Promise<Decision>;
+  };
+};
+
+function checkStock(client: Checks, key: string) {
+  return client.check(key, "inventory:read");
 }
 
-export function inventoryServer(validate: Validate, read = readInventory) {
-  return createServer(async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store')
-    const path = req.url?.split('?')[0]
-    if (path !== '/inventory' && path !== '/catalog') return res.writeHead(404).end()
-    if (req.method !== 'GET') return res.writeHead(405, { Allow: 'GET' }).end()
-    const headers = req.headersDistinct.authorization
-    const key = headers?.length === 1 && /^Bearer +([a-z0-9._~+\/-]+=*)$/i.exec(headers[0])?.[1]
-    if (!key) {
-      return res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end()
-    }
+function checkCatalog(client: Checks, key: string, origin: string | undefined, clientIp: string) {
+  return client.publishable.check(key, "catalog:read", { origin, clientIp });
+}
 
-    try {
-      if (path === '/catalog' && (req.headersDistinct.origin?.length ?? 0) > 1) return res.writeHead(400).end()
-      const decision = path === '/catalog'
-        ? await validate({
-            apiKey: key, keyKind: 'publishable', scope: 'catalog:read',
-            origin: req.headers.origin, clientIP: req.socket.remoteAddress,
-          })
-        : await validate({ apiKey: key, keyKind: 'secret', scope: 'inventory:read' })
-      if (decision.rateLimit) res.setHeader('RateLimit', decision.rateLimit)
-      if (decision.valid !== true) {
-        const limited = decision.reason === 'rate_limited' || decision.reason === 'ip_rate_limited'
-        if (limited && decision.retryAfterSeconds) {
-          res.setHeader('Retry-After', String(decision.retryAfterSeconds))
-        }
-        return res.writeHead(limited ? 429 : 403).end()
-      }
-    } catch {
-      return res.writeHead(503).end()
+type Reply = {
+  status: number;
+  headers?: Record<string, string>;
+  data?: object;
+};
+
+export async function read(
+  client: Checks,
+  path: string,
+  headers: NodeJS.Dict<string[]>,
+  peer?: string,
+): Promise<Reply> {
+  if (path !== "/inventory" && path !== "/catalog") return { status: 404 };
+  const values = headers.authorization;
+  const key = values?.length === 1 && /^Bearer ([^\s,]+)$/i.exec(values[0])?.[1];
+  if (!key) return { status: 401, headers: { "WWW-Authenticate": "Bearer" } };
+
+  let decision: Decision;
+  if (path === "/catalog") {
+    if (!peer || (headers.origin?.length ?? 0) > 1) return { status: 403 };
+    decision = await checkCatalog(client, key, headers.origin?.[0], peer);
+  } else {
+    decision = await checkStock(client, key);
+  }
+  if (!decision.allowed) {
+    if (decision.reason === "rate_limited" || decision.reason === "ip_rate_limited") {
+      const retry = decision.retryAfterSeconds;
+      const headers: Record<string, string> = retry && retry > 0 ? { "Retry-After": String(Math.ceil(retry)) } : {};
+      return { status: 429, headers };
     }
-    const items = path === '/catalog' ? [{ sku: 'pen' }] : read()
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ items }))
-  })
+    return { status: 403 };
+  }
+
+  const data = path === "/catalog"
+    ? { products: ["A100"] }
+    : { items: [{ sku: "A100", quantity: 12 }] };
+  return { status: 200, data };
+}
+
+export function inventory(client: Checks): RequestListener {
+  return async (request, response) => {
+    response.setHeader("Cache-Control", "no-store");
+    if (request.method !== "GET") {
+      response.writeHead(405, { Allow: "GET" }).end();
+      return;
+    }
+    const path = request.url?.split("?")[0] ?? "";
+    try {
+      const reply = await read(client, path, request.headersDistinct, request.socket.remoteAddress);
+      response.writeHead(reply.status, { "Content-Type": "application/json", ...reply.headers });
+      response.end(JSON.stringify(reply.data));
+    } catch {
+      response.writeHead(503).end();
+    }
+  };
 }

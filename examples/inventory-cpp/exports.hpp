@@ -1,76 +1,131 @@
 #pragma once
 
 #include <ukku/runtime.hpp>
+
+#include <chrono>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace inventory {
-struct ApprovedExport {
-    std::string id, owner_id, consumer_id;
+
+// Save one approved SKU with a server-generated ID after checking access.
+struct SavedExport {
+    std::string id, owner, consumer, sku, api_key, origin, address;
 };
 
-// Bind these operations to the current HTTPS request and the signed-in user's session.
-struct ExportExchange {
-    virtual ~ExportExchange() = default;
-    virtual std::string method() const = 0;
-    virtual std::string path() const = 0;
-    // Return an empty string for a missing or repeated header.
-    virtual std::string single_header(std::string_view name) const = 0;
-    virtual std::string peer_address() const = 0;
-    virtual std::string authenticated_user() const = 0;
-    virtual std::optional<ApprovedExport> approved_export(const std::string& user) = 0;
-    virtual void enqueue_once(const std::string& operation_id) = 0;
-    virtual void set_response_header(std::string_view name, const std::string& value) = 0;
-    virtual void set_token_body(const std::string& token) = 0;
+struct Request {
+    std::string id, user, consumer, api_key, origin, address;
 };
 
-template<class Client>
-int handle_export(ExportExchange& request, Client& client) {
-    request.set_response_header("Cache-Control", "no-store");
-    const bool issuing = request.path() == "/exports/authorize";
-    if (request.method() != "POST" || (!issuing && request.path() != "/exports")) return 404;
+struct Response {
+    int status;
+    std::string token{};
+    std::string_view cache_control = "no-store";
+};
 
-    try {
-        const auto user = request.authenticated_user();
-        ukku::runtime::ValidationInput input{};
-        input.api_key = request.single_header("X-API-Key");
-        if (user.empty() || input.api_key.empty()) return 401;
-        const auto job = request.approved_export(user);
-        if (!job || job->owner_id != user || job->id.empty() || job->consumer_id.empty()) return 403;
-
-        input.key_kind = "publishable";
-        input.scope = "exports:create";
-        input.consumer_id = job->consumer_id;
-        input.operation_id = job->id;
-        input.origin = request.single_header("Origin");
-        input.client_ip = request.peer_address();
-        if (input.origin.empty() || input.origin == "null" || input.client_ip.empty()) return 403;
-        if (issuing) {
-            input.issue_authorization_seconds = 60;
-        } else {
-            input.authorization_token = request.single_header("X-Export-Token");
-            if (input.authorization_token.empty()) return 403;
-        }
-
-        const auto decision = client.validate(input);
-        if (decision.reason == "ip_rate_limited" || decision.reason == "rate_limited") {
-            if (decision.retry_after) {
-                request.set_response_header("Retry-After", std::to_string(decision.retry_after->count()));
-            }
-            return 429;
-        }
-        if (issuing) {
-            if (decision.valid || decision.reason != "authorization_issued" ||
-                !decision.authorization_token || decision.authorization_token->empty()) return 403;
-            request.set_token_body(*decision.authorization_token);
-            return 200;
-        }
-        if (!decision.valid) return 403;
-        request.enqueue_once(job->id);
-        return 202;
-    } catch (const std::exception&) {
-        return 503;
-    }
+inline bool blank(std::string_view value) {
+    return value.find_first_not_of(" \r\n\t") == std::string_view::npos;
 }
+
+struct RuntimeApprovals {
+    decltype(ukku::runtime::start())& client;
+
+    std::string issue(const ukku::runtime::Access& input) {
+        return client.issue_authorization(input, 60).token;
+    }
+
+    void redeem(const ukku::runtime::Access& input, const std::string& token) {
+        client.redeem_authorization(input, token);
+    }
+};
+
+class Exports {
+    using Clock = std::chrono::steady_clock;
+    mutable std::mutex gate;
+    std::map<std::string, SavedExport> saved;
+    std::map<std::string, Clock::time_point> attempts;
+    std::set<std::string> pending;
+    std::map<std::string, std::string> jobs;
+
+    // Caller holds the lock. The session, consumer and socket address are trusted.
+    bool matches(const Request& request) const {
+        auto it = saved.find(request.id);
+        if (it == saved.end()) return false;
+        const auto& item = it->second;
+        return request.user == item.owner && request.consumer == item.consumer &&
+               request.api_key == item.api_key && request.origin == item.origin &&
+               request.address == item.address;
+    }
+
+    static ukku::runtime::Access context(const Request& request) {
+        return {request.api_key, "exports:create", request.origin, request.address,
+                request.consumer, request.id};
+    }
+
+public:
+    bool save(SavedExport item) {
+        if (blank(item.id) || blank(item.owner) || blank(item.consumer) || blank(item.sku) ||
+            blank(item.api_key) || blank(item.origin) || blank(item.address)) return false;
+        std::lock_guard lock(gate);
+        auto id = item.id;
+        return saved.emplace(std::move(id), std::move(item)).second;
+    }
+
+    std::optional<std::string> queued_sku(const std::string& id) const {
+        std::lock_guard lock(gate);
+        if (auto job = jobs.find(id); job != jobs.end()) return job->second;
+        return std::nullopt;
+    }
+
+    // POST /exports/authorize
+    template <class Approvals>
+    Response authorize(Approvals& client, const Request& request) {
+        {
+            std::lock_guard lock(gate);
+            if (!matches(request)) return {403};
+            if (pending.contains(request.id) || jobs.contains(request.id)) return {409};
+            auto now = Clock::now();
+            auto last = attempts.find(request.user);
+            if (last != attempts.end() && now - last->second < std::chrono::seconds(60)) {
+                return {429};
+            }
+            attempts[request.user] = now;
+        }
+        try {
+            auto token = client.issue(context(request));
+            if (blank(token)) return {403};
+            return {200, std::move(token)};
+        } catch (...) {
+            return {403};
+        }
+    }
+
+    // POST /exports. Do not hold the application lock across a network call.
+    template <class Approvals>
+    Response submit(Approvals& client, const Request& request, const std::string& token) {
+        {
+            std::lock_guard lock(gate);
+            if (!matches(request)) return {403};
+            if (blank(token)) return {400};
+            if (jobs.contains(request.id) || !pending.insert(request.id).second) return {409};
+        }
+        try {
+            client.redeem(context(request), token);
+        } catch (...) {
+            std::lock_guard lock(gate);
+            pending.erase(request.id);
+            return {403};
+        }
+        std::lock_guard lock(gate);
+        jobs.emplace(request.id, saved.at(request.id).sku);
+        pending.erase(request.id);
+        return {202};
+    }
+};
+
 } // namespace inventory

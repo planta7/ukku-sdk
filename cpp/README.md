@@ -7,129 +7,142 @@ Use the C++20 SDK on a trusted server. Link the CMake target
 `examples/inventory-cpp/README.md`. Use the [ukku-integration skill](https://ukku.io/SKILL.md)
 to adapt the example to your application.
 
-## Configure a replica
+## Start a replica
 
-For online validation, set `UKKU_VALIDATOR_URL` to `https://api.ukku.io`.
-Get the public response keys from your ukku administrator through an
-authenticated channel separate from the validation service. For offline validation,
-use the exact HTTPS origin of [Outpost](https://ukku.io/docs/outpost) and
-the output of `ukku-outpost response-jwks` from the trusted host.
-
-Set `UKKU_RUNTIME_RESPONSE_JWKS` to the JSON key set before startup.
-Restart after a key rotation. If the response cannot be verified, deny access.
-
-Follow the sandbox setup in `examples/README.md`. Set `UKKU_EXAMPLE_BUNDLE_DIR`
-to the private directory with the activated license and enrollment key.
-Set `UKKU_RUNTIME_INSTANCE_ID` to `replica-a` for the example. Keep each
-replica’s ID, instance key and lease file together across restarts.
-
-Set `UKKU_VALIDATOR_CA_FILE` to the path of a trusted CA bundle in PEM
-format. In `main.cpp`, the command uses the following client settings.
+Get `ukku.json` from your trusted activation download. It contains the
+signed license and a private Ed25519 enrollment key. Mount it as a secret.
+Keep it out of source control, logs, prompts and browser code.
 
 ```cpp
+#include <ukku/runtime.hpp>
+
 using namespace ukku::runtime;
-const auto replica = bundle / instance_id;
-Config config;
-config.validator_url = origin;
-config.tls.ca_file = ca_file;
-config.license_file = bundle / "license.json";
-config.enrollment_signer = load_signer(bundle / "enrollment.pem");
-config.instance_signer = load_signer(replica / "instance.pem");
-config.instance_id = instance_id;
-config.state = std::make_shared<FileStateStore>(replica / "lease.json");
-RuntimeClient client(std::move(config));
+auto client = start({.credentials = "/run/secrets/ukku.json", .instance_id = "stock-1"});
+client.require({key, "inventory:read"});
+// Run the protected operation here.
+client.close();
 ```
 
-## Basic example · Check inventory and catalog access
+For a server, keep the client open for the entire process. Use a different
+stable ID for every concurrent replica. To configure it entirely through
+the environment call `auto client = ukku::runtime::start();`.
 
-The SDK requires a secret key by default. Grant both scopes to the product
-and license. Save each key in its own file in the private bundle directory.
+| Environment setting | Default | Purpose |
+| --- | --- | --- |
+| `UKKU_CREDENTIALS` | `./ukku.json` | Private credentials file |
+| `UKKU_INSTANCE_ID` | Required | Replica ID such as `stock-1` |
+| `UKKU_STATE_DIR` | `.ukku-state` | Writable, persistent directory |
+| `UKKU_VALIDATOR_URL` | Origin in `ukku.json` | Approved HTTPS origin override |
+| `UKKU_RUNTIME_RESPONSE_JWKS` | Public keys in `ukku.json` | Manual verification key set |
 
-| Operation | Key | Scope | File | CSV |
-| --- | --- | --- | --- | --- |
-| Inventory | Secret | `inventory:read` | `consumer.key` | Product codes and quantities |
-| Catalog | Publishable | `catalog:read` | `catalog.key` | Product codes only |
+Online startup uses `https://api.ukku.io`. For manual setup, rotation or
+a custom online endpoint, obtain the public response keys from your
+ukku administrator through an authenticated channel separate from the validation service.
+Set `UKKU_RUNTIME_RESPONSE_JWKS` to the JSON itself before startup.
 
-The command writes CSV and has no browser origin or client IP. Use a separate
-catalog key without those restrictions. Leave one-time authorization optional
-for both reads. Use the CSV only if the command succeeds.
+For [Outpost](https://ukku.io/docs/outpost), use the same startup. The
+private `ukku.json` from authenticated activation includes the approved
+origin and public response keys. Keep the file read-only. Save the separate
+`license.json` for **Export for Outpost**. Never share `ukku.json` with
+the server operator.
 
-In `inventory.hpp`, call `ensure_lease` before checking the key. The command
-selects the key type and scope for the requested operation.
+To select an approved alternative, set `UKKU_VALIDATOR_URL` to the exact
+HTTPS origin. For a new address, also set `UKKU_VALIDATOR_APPROVAL` to
+the output of `ukku-outpost authorize-url LICENSE_ID URL` on the trusted
+host. Use the current license version ID. Restart after changes. Never
+switch validators on failure. For manual Outpost setup, verify the license
+independently, supply the approved origin and set `UKKU_RUNTIME_RESPONSE_JWKS`
+to the matching JSON from `ukku-outpost response-jwks` on the trusted host.
+
+The SDK generates and persists a distinct `instance.pem` per replica,
+recovers or obtains `lease.json` and renews it while idle. Keep both
+files under `<state_dir>/<instance_id>/` on a private volume across restarts.
+Drain requests before calling `close()` to release the lease and report
+any errors. The destructor attempts cleanup if the client leaves scope.
+For a planned restart use `close(false)` or set `.retain_lease = true`
+in `StartOptions`. Check `client.status()` for the instance ID, lease ID,
+expiration and whether background renewal failed. A local status never
+grants access.
+
+## Check a route
+
+Select the API key type and scope in your server code. Use `check` for
+a secret key and `check_public` for a publishable key. For browser requests,
+pass the actual origin, verified client address and any expected consumer
+from the authenticated session.
 
 ```cpp
-const auto decision = operation == Operation::catalog
-    ? client.validate({key, "catalog:read", {}, {}, "publishable"})
-    : client.validate({key, "inventory:read", {}, {}, "secret"});
+const auto inventory = client.check({key, "inventory:read"});
+const auto catalog = client.check_public({
+    .api_key = catalog_key, .scope = "catalog:read",
+    .origin = origin, .client_ip = peer, .consumer_id = consumer
+});
 ```
 
-Write data only when `decision.valid` is true. Handle exceptions and release
-the lease before the command exits. See
-[Publishable and secret API keys](https://ukku.io/docs/api-keys).
+Grant access only when the corresponding decision's `allowed()` is true.
+For a secret route, `require` throws `AccessDenied` on denial. Its
+`decision` field includes the reason, category and signed retry information.
+`HTTPError` represents a verified HTTP failure. Invalid settings,
+transport errors or failed verification can also throw. Stop protected
+work on every failure.
 
-## Advanced example · Approve one export
+## Approve one export
 
-A signed-in user selects inventory records and approves one export. In your
-HTTPS application, use a separate publishable key. Allow the storefront’s
-origin, grant `exports:create` to the license and key, and select
-**Require one-time authorization**.
-
-1. On `POST /exports/authorize`, check the user’s access and save the selection,
-   user and consumer under a unique export ID. Ask ukku for a token that
-   expires in 60 seconds. You can choose a lifetime of 1–300 seconds.
-2. On `POST /exports`, recheck ownership and validate the token from
-   `X-Export-Token` for the same export. Omit the lifetime on this call.
-
-On both requests, send the same key in `X-API-Key`. Pass the browser’s
-`Origin` header and the verified client address to ukku.
-
-In `exports.hpp`, `inventory::handle_export` reads the key into a fresh
-`ValidationInput` and looks up the approved selection for the current user.
+Check the signed-in user's access and save the approved selection with
+a unique operation ID. Use a publishable key configured to require
+one-time authorization. Set the lifetime to 1–300 seconds.
 
 ```cpp
-input.key_kind = "publishable";
-input.scope = "exports:create";
-input.consumer_id = job->consumer_id;
-input.operation_id = job->id;
-input.origin = request.single_header("Origin");
-input.client_ip = request.peer_address();
-if (input.origin.empty() || input.origin == "null" || input.client_ip.empty()) return 403;
-if (issuing) {
-    input.issue_authorization_seconds = 60;
-} else {
-    input.authorization_token = request.single_header("X-Export-Token");
-    if (input.authorization_token.empty()) return 403;
-}
-
-const auto decision = client.validate(input);
+Access input{.api_key = key, .scope = "exports:create",
+             .origin = origin, .client_ip = peer,
+             .consumer_id = consumer, .operation_id = export_id};
+const auto approval = client.issue_authorization(input, 60);
 ```
 
-A successful token request returns `authorization_issued` with
-`valid: false`. Check that `authorization_token` contains a token and return
-it with `Cache-Control: no-store`. Keep it out of URLs and logs. Start the
-export only after a verified positive decision on the second call. Use the
-export ID to prevent duplicate jobs.
+Return `approval.token` with `Cache-Control: no-store`. Keep it out of
+URLs and logs. On the second request, verify the user and selection again.
+Rebuild the same input using trusted session data and the new request.
+Read the token from a single request header.
 
-Run the [one-time authorization](https://ukku.io/docs/api-keys#approve-one-operation)
-checks in `examples/inventory-cpp` after building the project. The checks
-use sample approvals and need no sandbox.
-
-```sh
-ctest --test-dir build -C Release -R export_authorization --output-on-failure
+```cpp
+client.redeem_authorization(input, token);
+// Create the export once, using export_id for idempotency.
 ```
 
-## Client options
+Issuance grants no access. Both calls throw `AccessDenied` on a negative
+decision. See the [API key guide](https://ukku.io/docs/api-keys).
 
-For a long-running service, call `maintain_lease` with a stop token to
-renew while idle. Drain requests and stop renewal before calling `release`.
-Use `unix_socket` with `socket_origin` for a protected Unix socket. For
-mutual TLS, supply `tls.certificate_file` and `tls.private_key_file`.
-A `Signer` callback supports external Ed25519 signing.
+## Configuration and advanced startup
 
-Signed rate denials include retry metadata. Configuration entries expose
-`ConfigurationSource` and `ConfigurationValueType`. Use `value.has_value()`
-to distinguish an omitted value from JSON null. See the
-[server SDK guide](https://ukku.io/docs/sdks.md).
+Read `client.config().get("limit")` or `client.config(key).get("limit")`
+for an optional JSON value. An explicit JSON null remains a present value.
+For entry types and sources, inspect `config().raw.entries`.
+
+Explicit `StartOptions` settings take precedence over the environment.
+For a separate license and PKCS#8 Ed25519 enrollment key, supply trusted
+response keys independently and use the following form.
+
+```cpp
+StartOptions options;
+options.license_file = license_file;
+options.enrollment_key = enrollment_key;
+options.instance_id = "stock-1";
+options.state_dir = state_dir;
+options.validator_url = origin;
+options.tls.ca_file = trusted_ca;
+auto client = start(options);
+```
+
+Use `options.credentials` in place of `license_file` and `enrollment_key`
+for a single file. For mutual TLS add `tls.certificate_file` and
+`tls.private_key_file`. The client also exposes the full API through
+`client.raw()`, including `validate`, `license_configuration` and
+`api_key_configuration`.
+
+Construct `RuntimeClient(Config)` for custom `Signer` callbacks, state
+stores, instance metadata or a protected Unix socket with `socket_origin`.
+In this manual mode use `ensure_lease` at startup, `maintain_lease` with
+a stop token for idle renewal and `release` after draining requests.
 
 ## Build with CMake
 
@@ -158,16 +171,5 @@ conan export packaging/libcurl
 conan create . -s compiler.cppstd=20 --build=missing
 ```
 
-Require `ukku-runtime/0.2.0` and generate CMake dependencies with Conan
+Require `ukku-runtime/0.3.0` and generate CMake dependencies with Conan
 `CMakeDeps` to use the same target.
-
-## Check a secret key
-
-For a single check, build the [authorization example](examples/authorize.cpp)
-with `-DUKKU_BUILD_TESTS=ON`. Use the private directory for `replica-a`
-with the inventory key in `consumer.key`.
-
-```sh
-build/ukku_runtime_example "$UKKU_VALIDATOR_URL" "$UKKU_EXAMPLE_BUNDLE_DIR" \
-  "$UKKU_VALIDATOR_CA_FILE" inventory:read
-```

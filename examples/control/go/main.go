@@ -4,44 +4,78 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/planta7/ukku-sdk/control"
 )
 
-func products(ctx context.Context, origin, token, organization string) (control.ProductPage, error) {
-	if strings.TrimSpace(token) == "" || strings.TrimSpace(organization) == "" {
-		return control.ProductPage{}, errors.New("missing operator or organization")
+func endpoint(raw string) (string, error) {
+	if raw == "" {
+		return "https://console.ukku.io", nil
 	}
-	client, err := control.NewClient(origin)
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" && u.Path != "/" ||
+		u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid Control origin")
+	}
+	local := u.Hostname() == "127.0.0.1" || u.Hostname() == "::1" || u.Hostname() == "localhost"
+	if u.Scheme != "https" && !(local && u.Scheme == "http") {
+		return "", errors.New("HTTPS required")
+	}
+	return strings.TrimSuffix(raw, "/"), nil
+}
+
+func products(ctx context.Context) error {
+	token := strings.TrimSpace(os.Getenv("UKKU_OPERATOR_TOKEN"))
+	id := control.UUID(strings.TrimSpace(os.Getenv("UKKU_ORGANIZATION_ID")))
+	if token == "" || id == "" {
+		return errors.New("missing credentials or organization")
+	}
+	base, err := endpoint(os.Getenv("UKKU_API_URL"))
 	if err != nil {
-		return control.ProductPage{}, err
+		return err
 	}
-	auth := control.CallOptions{BearerToken: token}
-	memberships, err := client.ListOrganizations(ctx, auth)
+	client, err := control.NewClient(base, control.WithToken(token))
 	if err != nil {
-		return control.ProductPage{}, err
+		return err
 	}
-	for _, org := range memberships.Items {
-		if org.ID == control.UUID(organization) && org.Status == control.OrganizationStatusActive {
-			return client.ListProducts(ctx, control.ListProductsParams{
-				UkkuOrganization: org.ID,
-				Limit:            new(int64(25)),
-			}, auth)
+	memberships, err := client.Organizations().List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, membership := range memberships.Items {
+		if membership.ID != id || membership.Status != control.OrganizationStatusActive {
+			continue
 		}
+		org, err := client.Organization(id)
+		if err != nil {
+			return err
+		}
+		limit := int64(25)
+		page, err := org.Products().List(ctx, control.ListProductsParams{Limit: &limit})
+		if err != nil {
+			return err
+		}
+		for i, product := range page.Items {
+			if i == int(limit) {
+				break
+			}
+			fmt.Println(product.Slug)
+		}
+		return nil
 	}
-	return control.ProductPage{}, errors.New("no active membership")
+	return errors.New("no active membership")
 }
 
 func main() {
-	page, err := products(context.Background(), os.Getenv("UKKU_CONTROL_URL"),
-		os.Getenv("UKKU_OPERATOR_TOKEN"), os.Getenv("UKKU_ORGANIZATION_ID"))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	err := products(ctx)
+	cancel()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Cannot list products. Check your session and administrator access to the selected organization.")
+		fmt.Fprintln(os.Stderr, "Could not list products. Check your token, organization and access.")
 		os.Exit(1)
-	}
-	for _, product := range page.Items {
-		fmt.Println(product.Slug)
 	}
 }

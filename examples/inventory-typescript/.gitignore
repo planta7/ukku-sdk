@@ -1,1 +1,5 @@
 node_modules/
+ukku.json
+.ukku-state/
+*.key
+*.pem

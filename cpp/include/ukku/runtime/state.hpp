@@ -17,6 +17,58 @@
 
 namespace ukku::runtime {
 
+namespace detail {
+
+// Write and sync the private file before publishing its name. Instance keys must never be replaced.
+inline void write_private(const std::filesystem::path& path, std::string_view data, bool replace) {
+    const auto temp = path.parent_path() / (".ukku-state-" + base64(nonce(), true));
+#ifdef _WIN32
+    auto file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw StateError("unable to create ukku runtime state file");
+    DWORD written{};
+    const bool durable = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+                         written == data.size() && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file);
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!durable || !closed || !MoveFileExW(temp.c_str(), path.c_str(), flags)) {
+        const auto code = GetLastError();
+        DeleteFileW(temp.c_str());
+        if (!replace && durable && closed && (code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS)) return;
+        throw StateError("unable to persist ukku runtime state file");
+    }
+#else
+    int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) throw StateError("unable to create ukku runtime state file");
+    try {
+        while (!data.empty()) {
+            const auto written = ::write(fd, data.data(), data.size());
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) throw StateError("unable to write ukku runtime state file");
+            data.remove_prefix(static_cast<std::size_t>(written));
+        }
+        if (::fsync(fd) != 0) throw StateError("unable to sync ukku runtime state file");
+        if (::close(std::exchange(fd, -1)) != 0) throw StateError("unable to close ukku runtime state file");
+        if (replace) {
+            std::filesystem::rename(temp, path);
+        } else {
+            if (::link(temp.c_str(), path.c_str()) != 0 && errno != EEXIST)
+                throw StateError("unable to publish ukku runtime key");
+            std::filesystem::remove(temp);
+        }
+        fd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0 || ::fsync(fd) != 0) throw StateError("unable to sync ukku runtime state directory");
+        if (::close(std::exchange(fd, -1)) != 0) throw StateError("unable to close ukku runtime state directory");
+    } catch (...) {
+        if (fd >= 0) ::close(fd);
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        throw;
+    }
+#endif
+}
+
+} // namespace detail
+
 class FileStateStore final : public StateStore {
 public:
     explicit FileStateStore(std::filesystem::path path)
@@ -41,48 +93,10 @@ public:
                      {"renew_at", detail::format_time(value->renew_at)}};
         }
         const auto data = detail::Json{{"version", 1}, {"state", std::move(state)}}.dump();
-        const auto temp = path_.parent_path() / (".ukku-lease-" + detail::base64(detail::nonce(), true));
-        write_temp(temp, data);
+        detail::write_private(path_, data, true);
     }
 
 private:
-    void write_temp(const std::filesystem::path& temp, std::string_view data) {
-#ifdef _WIN32
-        auto file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) throw StateError("unable to create ukku runtime state file");
-        DWORD written{};
-        const bool durable = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
-                             written == data.size() && FlushFileBuffers(file);
-        const bool closed = CloseHandle(file);
-        if (!durable || !closed || !MoveFileExW(temp.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(temp.c_str());
-            throw StateError("unable to persist ukku runtime state file");
-        }
-#else
-        int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (fd < 0) throw StateError("unable to create ukku runtime state file");
-        try {
-            while (!data.empty()) {
-                const auto written = ::write(fd, data.data(), data.size());
-                if (written < 0 && errno == EINTR) continue;
-                if (written <= 0) throw StateError("unable to write ukku runtime state file");
-                data.remove_prefix(static_cast<std::size_t>(written));
-            }
-            if (::fsync(fd) != 0) throw StateError("unable to sync ukku runtime state file");
-            if (::close(std::exchange(fd, -1)) != 0) throw StateError("unable to close ukku runtime state file");
-            std::filesystem::rename(temp, path_);
-            fd = ::open(path_.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (fd < 0 || ::fsync(fd) != 0) throw StateError("unable to sync ukku runtime state directory");
-            if (::close(std::exchange(fd, -1)) != 0) throw StateError("unable to close ukku runtime state directory");
-        } catch (...) {
-            if (fd >= 0) ::close(fd);
-            std::error_code ignored;
-            std::filesystem::remove(temp, ignored);
-            throw;
-        }
-#endif
-    }
-
     std::filesystem::path path_;
 };
 

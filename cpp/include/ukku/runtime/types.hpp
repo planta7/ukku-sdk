@@ -10,6 +10,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ukku/runtime/models.hpp>
@@ -27,11 +28,24 @@ struct StateError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+enum class Category { Allowed, RateLimit, UsageLimit, License, Instance, Denied };
+
+inline Category denial_category(std::string_view reason) {
+    if (reason.ends_with("rate_limited")) return Category::RateLimit;
+    if (reason == "usage_limit_exceeded") return Category::UsageLimit;
+    if (reason.starts_with("license_")) return Category::License;
+    if (reason == "instance_limit_exceeded" || reason.starts_with("runtime_instance_") ||
+        reason.starts_with("runtime_lease_")) return Category::Instance;
+    return Category::Denied;
+}
+
 struct HTTPError : std::runtime_error {
     int status;
     std::string reason;
     std::optional<std::string> rate_limit;
     std::optional<std::chrono::seconds> retry_after;
+
+    Category category() const { return denial_category(reason); }
 
     HTTPError(int code, std::string why, std::optional<std::string> rate,
               std::optional<std::chrono::seconds> retry)

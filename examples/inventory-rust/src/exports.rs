@@ -1,116 +1,204 @@
-//! Adapt to your HTTPS handlers. Read single headers and reject duplicates.
-#![allow(dead_code)]
-use ukku_runtime::{RuntimeClient, ValidationRequest, ValidationRequestKeyKind};
+//! Framework-independent handlers for an authenticated HTTPS application.
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use ukku_runtime::{Check, Runtime};
 
-#[derive(Clone, Copy)]
-pub struct Approval<'a> {
-    pub owner: &'a str,
-    pub consumer: &'a str,
-    pub export_id: &'a str,
+/// Written by the application after checking the user's access to one SKU.
+#[derive(Clone)]
+pub struct SavedExport {
+    pub id: String,
+    pub owner: String,
+    pub consumer: String,
+    pub sku: String,
+    pub api_key: String,
+    pub origin: String,
+    pub address: IpAddr,
 }
+
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
-    pub method: &'a str,
-    pub path: &'a str,
-    pub session_user: &'a str,
-    pub api_key: &'a str, // X-API-Key
-    pub token: &'a str,   // X-Export-Token
+    pub id: &'a str,
+    pub user: &'a str,
+    pub consumer: &'a str,
+    pub api_key: &'a str,
     pub origin: &'a str,
-    pub verified_peer: &'a str,
-    pub approved: Option<Approval<'a>>, // Load from trusted storage for this user.
+    pub address: IpAddr,
 }
-pub struct Reply {
+
+pub struct Response {
     pub status: u16,
-    pub token: Option<String>,
-    pub retry_after: Option<i64>,
     pub cache_control: &'static str,
+    pub token: Option<String>,
 }
 
-pub async fn handle(
-    request: Request<'_>,
-    client: &RuntimeClient,
-    enqueue_once: impl FnOnce(&str),
-) -> Reply {
-    process(
-        request,
-        async |input| client.validate(input).await.map_err(|_| ()),
-        enqueue_once,
-    )
-    .await
-}
-
-async fn process(
-    request: Request<'_>,
-    validate: impl AsyncFnOnce(ValidationRequest) -> Result<ukku_runtime::Decision, ()>,
-    enqueue_once: impl FnOnce(&str),
-) -> Reply {
-    let reply = |status| Reply {
+fn response(status: u16) -> Response {
+    Response {
         status,
-        token: None,
-        retry_after: None,
         cache_control: "no-store",
-    };
-    let issuing = match (request.method, request.path) {
-        ("POST", "/exports/authorize") => true,
-        ("POST", "/exports") => false,
-        _ => return reply(404),
-    };
-    if request.session_user.trim().is_empty() || request.api_key.trim().is_empty() {
-        return reply(401);
+        token: None,
     }
-    let Some(job) = request.approved else {
-        return reply(403);
-    };
-    if job.owner != request.session_user
-        || job.export_id.trim().is_empty()
-        || job.consumer.trim().is_empty()
-        || request.origin.trim().is_empty()
-        || request.origin == "null"
-        || request.verified_peer.trim().is_empty()
-        || !issuing && request.token.trim().is_empty()
-    {
-        return reply(403);
-    }
-    let mut input = ValidationRequest::new(request.api_key.into(), "exports:create".into());
-    input.key_kind = Some(ValidationRequestKeyKind::Publishable);
-    input.operation_id = Some(job.export_id.into());
-    input.consumer_id = Some(job.consumer.into());
-    input.origin = Some(request.origin.into());
-    input.client_ip = Some(request.verified_peer.into());
-    if issuing {
-        input.issue_authorization_seconds = Some(60);
-    } else {
-        input.authorization_token = Some(request.token.into());
-    }
-    let Ok(decision) = validate(input).await else {
-        return reply(503);
-    };
-    if matches!(decision.reason.as_str(), "ip_rate_limited" | "rate_limited") {
-        return Reply {
-            retry_after: decision.retry_after_seconds,
-            ..reply(429)
-        };
-    }
-    if issuing {
-        if !decision.valid
-            && decision.reason == "authorization_issued"
-            && decision
-                .authorization_token
-                .as_ref()
-                .is_some_and(|t| !t.trim().is_empty())
-        {
-            return Reply {
-                token: decision.authorization_token,
-                ..reply(200)
-            };
-        }
-    } else if decision.valid {
-        enqueue_once(job.export_id);
-        return reply(202);
-    }
-    reply(403)
 }
 
-#[cfg(test)]
-#[path = "checks.rs"]
-mod checks;
+pub struct Denied;
+
+pub trait Approvals {
+    fn issue(&self, input: Check, id: &str) -> impl Future<Output = Result<String, Denied>>;
+    fn redeem(
+        &self,
+        input: Check,
+        id: &str,
+        token: &str,
+    ) -> impl Future<Output = Result<(), Denied>>;
+}
+
+impl Approvals for Runtime {
+    async fn issue(&self, input: Check, id: &str) -> Result<String, Denied> {
+        let approval = self
+            .issue_authorization(input, id, 60)
+            .await
+            .map_err(|_| Denied)?;
+        Ok(approval.token)
+    }
+
+    async fn redeem(&self, input: Check, id: &str, token: &str) -> Result<(), Denied> {
+        self.redeem_authorization(input, id, token)
+            .await
+            .map_err(|_| Denied)?;
+        Ok(())
+    }
+}
+
+struct Entry {
+    item: SavedExport,
+    pending: AtomicBool,
+    queued: OnceLock<()>,
+}
+
+// Cancellation or a failed redemption must release the in-flight reservation.
+struct Reservation<'a>(&'a AtomicBool);
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+pub struct Exports {
+    entries: HashMap<String, Entry>,
+    attempts: Mutex<HashMap<String, Instant>>,
+}
+
+impl Exports {
+    pub fn save(&mut self, item: SavedExport) -> bool {
+        if [
+            &item.id,
+            &item.owner,
+            &item.consumer,
+            &item.sku,
+            &item.api_key,
+            &item.origin,
+        ]
+        .iter()
+        .any(|value| value.trim().is_empty())
+            || self.entries.contains_key(&item.id)
+        {
+            return false;
+        }
+        self.entries.insert(
+            item.id.clone(),
+            Entry {
+                item,
+                pending: AtomicBool::new(false),
+                queued: OnceLock::new(),
+            },
+        );
+        true
+    }
+
+    pub fn queued_sku(&self, id: &str) -> Option<&str> {
+        let entry = self.entries.get(id)?;
+        entry.queued.get()?;
+        Some(&entry.item.sku)
+    }
+
+    fn lookup(&self, request: Request<'_>) -> Option<(&Entry, Check)> {
+        let entry = self.entries.get(request.id)?;
+        let item = &entry.item;
+        if request.user != item.owner
+            || request.consumer != item.consumer
+            || request.api_key != item.api_key
+            || request.origin != item.origin
+            || request.address != item.address
+        {
+            return None;
+        }
+        let mut input = Check::new(request.api_key, "exports:create");
+        input.origin = Some(request.origin.to_owned());
+        input.client_ip = Some(request.address.to_string());
+        input.consumer_id = Some(request.consumer.to_owned());
+        Some((entry, input))
+    }
+
+    // POST /exports/authorize
+    pub async fn authorize(&self, client: &impl Approvals, request: Request<'_>) -> Response {
+        let Some((entry, input)) = self.lookup(request) else {
+            return response(403);
+        };
+        if entry.pending.load(Ordering::Acquire) || entry.queued.get().is_some() {
+            return response(409);
+        }
+        {
+            let Ok(mut attempts) = self.attempts.lock() else {
+                return response(503);
+            };
+            if attempts
+                .get(request.user)
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(60))
+            {
+                return response(429);
+            }
+            attempts.insert(request.user.to_owned(), Instant::now());
+        }
+        match client.issue(input, &entry.item.id).await {
+            Ok(token) if !token.trim().is_empty() => Response {
+                token: Some(token),
+                ..response(200)
+            },
+            _ => response(403),
+        }
+    }
+
+    // POST /exports
+    pub async fn export(
+        &self,
+        client: &impl Approvals,
+        request: Request<'_>,
+        token: &str,
+    ) -> Response {
+        let Some((entry, input)) = self.lookup(request) else {
+            return response(403);
+        };
+        if token.trim().is_empty() {
+            return response(400);
+        }
+        if entry.pending.swap(true, Ordering::AcqRel) {
+            return response(409);
+        }
+        let _reservation = Reservation(&entry.pending);
+        if entry.queued.get().is_some() {
+            return response(409);
+        }
+        if client.redeem(input, &entry.item.id, token).await.is_err() {
+            return response(403);
+        }
+        entry.queued.get_or_init(|| ());
+        response(202)
+    }
+}

@@ -77,6 +77,10 @@ func LoadSigner(path string) (crypto.Signer, error) {
 		return nil, err
 	}
 	defer clear(raw)
+	return parseSigner(raw)
+}
+
+func parseSigner(raw []byte) (crypto.Signer, error) {
 	der := raw
 	if block, rest := pem.Decode(raw); block != nil {
 		defer clear(block.Bytes)
@@ -104,6 +108,10 @@ func ReadLicenseIdentity(path string) (LicenseIdentity, error) {
 		return LicenseIdentity{}, err
 	}
 	defer clear(raw)
+	return readIdentity(raw, nil)
+}
+
+func readIdentity(raw []byte, mode *string) (LicenseIdentity, error) {
 	var envelope struct {
 		Version   string `json:"version"`
 		Algorithm string `json:"algorithm"`
@@ -120,6 +128,7 @@ func ReadLicenseIdentity(path string) (LicenseIdentity, error) {
 	}
 	defer clear(payload)
 	var data struct {
+		Mode    string `json:"mode"`
 		ID      string `json:"id"`
 		Lineage string `json:"license_lineage_id"`
 		Auth    struct {
@@ -129,6 +138,9 @@ func ReadLicenseIdentity(path string) (LicenseIdentity, error) {
 	}
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return LicenseIdentity{}, errors.New("invalid runtime license payload")
+	}
+	if mode != nil {
+		*mode = data.Mode
 	}
 	return checkedIdentity(LicenseIdentity{data.ID, data.Lineage, data.Auth.KeyID, data.Auth.Thumbprint})
 }

@@ -1,2 +1,7 @@
 bin/
 obj/
+.ukku-state/
+ukku.json
+license.json
+*.key
+*.pem

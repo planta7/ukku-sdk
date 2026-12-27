@@ -1,79 +1,88 @@
-# List products with the Control SDK
+# List an organization's products
 
-List up to 25 product slugs for the organization you select. An empty list
-means the request succeeded and there are no products to show.
+Each command prints up to 25 product slugs, one per line. It reads one page
+and exits successfully with no output if the page is empty. A missing input,
+denied request or failed lookup produces a nonzero exit status.
 
-Use the [ukku-integration skill](https://ukku.io/SKILL.md)
-to adapt the example to your application.
+These examples use the [ukku Control SDKs](https://ukku.io/docs/control-sdks)
+on a trusted machine. All six commands follow the same sequence.
 
-## Choose an organization
+1. Call `GET /organizations` with the operator's token. This request has no
+   `Ukku-Organization` header.
+2. Find an active membership whose ID exactly matches the selected organization.
+   Stop if the list is empty or the membership is missing or suspended.
+3. Bind that UUID once. The SDK sets `Ukku-Organization` for
+   `GET /products?limit=25`. If access fails, the command stops.
 
-Use a trusted backend. Supply your operator bearer token through
-`UKKU_OPERATOR_TOKEN` from your secret store. Choose the UUID of an active
-membership from [your organizations](https://ukku.io/docs/control#identity-organizations-and-control-access).
-You need administrator access to list products. Complete passkey verification
-first if the organization requires it.
+## Build and test locally
 
-```sh
-export UKKU_CONTROL_URL=https://console.ukku.io
-export UKKU_ORGANIZATION_ID='<organization-uuid>'
-```
+Start in this directory. Choose one language. The Python 3.12+ fixture
+starts a temporary loopback server and launches the command with synthetic
+credentials. It checks the bearer token, API version, membership lookup,
+organization isolation, page limit, empty results and denial paths.
+It needs no ukku account.
 
-Each example checks your membership before calling `GET /products`. If access
-is denied, check your session and permissions for the selected organization.
+### Go
 
-## Go
-
-Run [main.go](go/main.go) with Go 1.27.5 or later.
-
-```sh
-cd go
-go mod tidy
-go run .
-```
-
-## TypeScript
-
-Run [products.ts](typescript/products.ts) with Node.js 26.15.1.
+Use Go 1.27.5.
 
 ```sh
-cd typescript
-npm install
-npm start
+(cd go && go mod tidy && go build -o products .)
+python3 test_products.py ./go/products
 ```
 
-## Java
+### TypeScript
 
-Run [Products.java](jvm/src/main/java/Products.java) with JDK 17 or later and Gradle 9.9.4.
+Use Node.js 26 with native TypeScript support.
 
 ```sh
-cd jvm
-gradle -q run
+(cd typescript && npm install && npm run check)
+python3 test_products.py node typescript/products.ts
 ```
 
-## Kotlin
+### Java and Kotlin
 
-Run [Products.kt](jvm/src/main/kotlin/Products.kt) with JDK 17 or later and Gradle 9.9.4.
+Use Gradle with JDK 17 or newer. The distribution includes both entry points.
 
 ```sh
-cd jvm
-gradle -q run -Planguage=kotlin
+gradle -p jvm installDist
+python3 test_products.py java -cp 'jvm/build/install/products/lib/*' Products
+python3 test_products.py java -cp 'jvm/build/install/products/lib/*' ProductsKt
 ```
 
-## .NET
+### Rust
 
-Run [Products.cs](dotnet/Products.cs) with the .NET 11 SDK.
+Use stable Rust with the 2024 edition.
 
 ```sh
-cd dotnet
-dotnet run
+cargo build --manifest-path rust/Cargo.toml
+python3 test_products.py ./rust/target/debug/ukku-control-example
 ```
 
-## Rust
+### .NET
 
-Run [src/main.rs](rust/src/main.rs) with Rust 1.101.0 and Tokio.
+Use the .NET 11 SDK.
 
 ```sh
-cd rust
-cargo run
+dotnet build dotnet/Control.csproj
+python3 test_products.py dotnet dotnet/bin/Debug/net11.0/Control.dll
 ```
+
+## Run with your organization
+
+Choose an active membership and confirm the operator has permission to
+read products. Provide the private operator token as `UKKU_OPERATOR_TOKEN`
+through your secret manager. Set `UKKU_ORGANIZATION_ID` to the chosen UUID.
+Keep tokens out of commands, shell history, logs and source control.
+
+Leave `UKKU_API_URL` unset for `https://console.ukku.io`. An explicit
+override must be a trusted HTTPS origin. The commands permit HTTP on
+loopback for local fixtures. Never send a real token to a fixture.
+
+Run the executable and arguments that follow `test_products.py` above.
+For example, after building TypeScript, run `node typescript/products.ts`.
+If the service requires a passkey, complete verification before trying
+again. See the [Control guide](https://ukku.io/docs/control) for access
+and organization selection.
+
+For help adapting this project, use the [ukku integration skill](https://ukku.io/SKILL.md).

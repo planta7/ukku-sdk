@@ -107,6 +107,133 @@ void test_state() {
     require(!store.load(), "cleared state recovered a lease");
 }
 
+template<class Error, class Fn>
+void rejects(Fn run, const char* message) {
+    try { run(); }
+    catch (const Error&) { return; }
+    throw std::runtime_error(message);
+}
+
+void test_access() {
+    Access input{"key", "scope", "https://shop.example", "127.0.0.1", "shop", "export-1"};
+    const auto request = detail::request(input, "publishable");
+    require(request.key_kind == "publishable" && request.consumer_id == "shop" &&
+            request.client_ip == input.client_ip && request.operation_id == "export-1", "lost operation context");
+    AccessDecision denied{};
+    denied.reason = "ip_rate_limited";
+    require(!denied.allowed() && denied.category() == Category::RateLimit, "rate denial category");
+    rejects<AccessDenied>([&] { detail::require_allowed(denied); }, "accepted denied operation");
+    rejects<AccessDenied>([&] { detail::approval(denied); }, "accepted denied approval");
+    denied.reason = "authorization_issued";
+    denied.authorization_token = "ua_" + std::string(43, 'a');
+    require(detail::approval(denied).token == denied.authorization_token, "lost authorization token");
+    rejects<AccessDenied>([&] { detail::require_allowed(denied); }, "issuance granted access");
+    require(denial_category("usage_limit_exceeded") == Category::UsageLimit &&
+            denial_category("instance_limit_exceeded") == Category::Instance &&
+            denial_category("license_expired") == Category::License, "wrong denial category");
+    Settings settings;
+    ConfigurationEntry entry;
+    entry.key = "limit";
+    entry.value = INT64_MAX;
+    settings.raw.entries.push_back(entry);
+    require(settings.get("limit")->get<std::int64_t>() == INT64_MAX, "lost setting precision");
+    settings.raw.entries[0].masked = true;
+    require(!settings.get("limit") && !settings.get("missing"), "exposed masked setting");
+}
+
+void test_start() {
+    namespace fs = std::filesystem;
+    namespace wire = ukku::runtime::detail;
+    const auto root = fs::temp_directory_path() / ("ukku-start-" + wire::base64(wire::nonce(), true));
+    fs::create_directory(root);
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(path, ignored); }
+    } cleanup{root};
+    const auto credentials = root / "ukku.json";
+    const auto enrollment = root / "enrollment.pem";
+    wire::create_key(enrollment);
+    const auto signer = load_signer(enrollment);
+    const auto id = "e64e1f31-57b1-42b9-b20c-4bdedf721512";
+    const wire::Json jwks{{"keys", wire::Json::array({{
+        {"kid", "response"}, {"kty", "OKP"}, {"crv", "Ed25519"}, {"alg", "Ed25519"},
+        {"use", "sig"}, {"x", wire::base64(wire::nonce(), true)}
+    }})}};
+    auto write_credentials = [&](std::string mode) {
+        const wire::Json payload{{"id", id}, {"mode", mode}, {"license_lineage_id", id},
+            {"deployment_authentication", {{"key_id", id}, {"thumbprint", wire::thumbprint(wire::jwk(signer))}}}};
+        const wire::Json license{{"version", "ukku-signed-envelope/v1"}, {"algorithm", "Ed25519"},
+            {"payload", wire::base64(wire::as_bytes(payload.dump()), true)}, {"signature", wire::base64(Bytes(64), true)}};
+        const wire::Json document{{"version", "ukku-credentials/v1"}, {"license", license}, {"response_jwks", jwks},
+            {"enrollment_private_key", wire::read_file(enrollment, 16384)}};
+        wire::write_private(credentials, document.dump(), true);
+        wire::write_private(root / "license.json", license.dump(), true);
+    };
+    const auto empty = [](const char*) -> const char* { return nullptr; };
+    const auto raw = jwks.dump();
+    const auto trust = [&](std::string_view name) { return name == "UKKU_RUNTIME_RESPONSE_JWKS" ? raw.c_str() : nullptr; };
+    const auto state = root / "state";
+    const auto key_file = state / "stock-1" / "instance.pem";
+    StartOptions options{.credentials = credentials, .instance_id = "stock-1", .state_dir = state,
+                         .validator_url = "https://api.ukku.io"};
+    write_credentials("unsupported");
+    rejects<std::invalid_argument>([&] { wire::prepare(options, trust); }, "unknown license mode");
+    write_credentials("online");
+    auto invalid = options;
+    invalid.instance_id = "../escape";
+    rejects<std::invalid_argument>([&] { wire::prepare(invalid, empty); }, "unsafe instance ID");
+    auto outpost = options;
+    outpost.validator_url = "https://outpost.example";
+    rejects<AuthenticationError>([&] { wire::prepare(outpost, empty); }, "hosted keys escaped to Outpost");
+    rejects<AuthenticationError>([&] { wire::prepare(options, [](std::string_view name) { return name == "UKKU_RUNTIME_RESPONSE_JWKS" ? "" : nullptr; }); },
+                                 "empty explicit trust ignored");
+    require(!fs::exists(state), "invalid configuration created state");
+
+    auto initial = wire::prepare(options, empty);
+    auto previous = initial.config.instance_signer.public_key;
+    wire::create_key(key_file);
+    require(previous == load_signer(key_file).public_key, "concurrent key creation replaced identity");
+#ifndef _WIN32
+    require((fs::status(key_file).permissions() & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none,
+            "private key accessible to other users");
+#endif
+    const auto now = wire::now();
+    const Lease lease{id, "stock-1", id, id, now, now + std::chrono::seconds(600)};
+    const auto thumbprint = wire::thumbprint(wire::jwk(initial.config.instance_signer));
+    initial.config.state->save(LeaseState{lease, thumbprint, now + std::chrono::seconds(500)});
+    {
+        auto client = start(options);
+        require(client.status().active && client.status().instance_id == "stock-1" &&
+                client.status().expires_at == lease.expires_at, "failed to recover lease");
+        rejects<std::invalid_argument>([&] { (void)client.check({"", "scope"}); }, "accepted empty key");
+        rejects<std::invalid_argument>([&] { (void)client.issue_authorization({"key", "scope"}); }, "missing operation ID");
+        rejects<std::invalid_argument>([&] { client.redeem_authorization({"key", "scope"}, ""); }, "missing token");
+        rejects<std::invalid_argument>([&] {
+            client.redeem_authorization({.api_key = "key", .scope = "scope", .operation_id = "job"}, "bad");
+        }, "malformed token");
+        client.close(false);
+        client.close();
+        require(!client.status().active, "client remained active after close");
+        rejects<StateError>([&] { client.raw().ensure_lease(); }, "closed client could re-enroll");
+    }
+    {
+        options.retain_lease = true;
+        auto client = start(options);
+        require(client.status().active, "restart lost its lease");
+    }
+    write_credentials("outpost");
+    rejects<std::invalid_argument>([&] { wire::prepare(options, trust); }, "offline license used hosted origin");
+    write_credentials("online");
+    outpost.enrollment_key = enrollment;
+    outpost.license_file = root / "license.json";
+    rejects<std::invalid_argument>([&] { wire::prepare(outpost, trust); }, "conflicting credentials");
+    outpost.credentials.clear();
+    require(wire::prepare(outpost, trust).config.instance_signer.public_key == previous, "separate files changed identity");
+    fs::remove(key_file);
+    rejects<StateError>([&] { wire::prepare(outpost, trust); }, "replaced missing instance key");
+    require(!fs::exists(key_file), "created key despite saved lease");
+}
+
 struct VectorKeys {
     Bytes public_key;
     Bytes get(std::string_view id) const {
@@ -118,6 +245,19 @@ struct VectorKeys {
 void test_conformance(const std::filesystem::path& path) {
     namespace wire = ukku::runtime::detail;
     const auto fixture = wire::decode(wire::read_file(path, 64 << 10));
+    const auto& site = fixture.at("outpost");
+    const auto& envelope = site.at("license");
+    wire::Json claims;
+    wire::parse_identity(envelope, &claims);
+    auto resolve = [&](std::string url, const char* approval = nullptr) {
+        return wire::outpost_origin(envelope, claims, &site, url, nullptr, approval);
+    };
+    require(resolve("") == "https://outpost.example", "default Outpost origin");
+    require(resolve("https://backup.example:8443") == "https://backup.example:8443", "approved alternate");
+    const auto approval = wire::text(site, "approval");
+    require(resolve("https://new.example", approval.c_str()) == "https://new.example", "signed approval");
+    rejects<AuthenticationError>([&] { resolve("https://new.example"); }, "unapproved origin");
+    rejects<AuthenticationError>([&] { resolve("https://other.example", approval.c_str()); }, "misapplied approval");
     const auto& vector = fixture.at("runtime");
     require(fixture.at("version").get<std::string>() == contract::api_version, "contract version differs");
     const auto hex = vector.at("seed_hex").get<std::string>();
@@ -194,6 +334,8 @@ int main(int argc, char** argv) {
         test_signature();
         test_state();
         test_configuration();
+        test_access();
+        test_start();
         require(argc == 2, "conformance fixture path required");
         test_conformance(argv[1]);
         test_transport_timeout();

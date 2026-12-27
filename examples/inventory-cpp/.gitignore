@@ -1,2 +1,8 @@
-/build/
-/CMakeUserPresets.json
+build/
+CMakeUserPresets.json
+.ukku-state/
+ukku.json
+license.json
+*.key
+*.pem
+ukku-sdk/

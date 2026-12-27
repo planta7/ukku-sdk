@@ -1,32 +1,117 @@
-# Inventory in .NET
+# Inventory and one-time exports in C#
 
-Use the .NET 11 SDK. Follow the [sandbox setup](../README.md#prepare-a-sandbox)
-for online validation or Outpost. Save the secret key as `consumer.key`
-and a publishable key as `catalog.key` inside the private bundle directory.
-Use a catalog key without browser origin or per-IP restrictions.
-For a private HTTPS root, set `UKKU_VALIDATOR_CA_FILE` to its PEM file.
-Provision response keys separately using `UKKU_RUNTIME_RESPONSE_JWKS`.
-Adapt this command with the [ukku-integration skill](https://ukku.io/SKILL.md).
+The command in [Inventory.cs](Inventory.cs) checks access before printing stock,
+product codes or a report. A separate pair of handlers in
+[Exports.cs](Exports.cs) shows how an authenticated web application can
+approve a single export.
 
-### Read inventory or the catalog
+## Build and test
 
-[Inventory.cs](Inventory.cs) checks `inventory:read` for stock and `catalog:read` for
-product codes. Run one command at a time per replica. Only use CSV on exit code zero.
+Use the .NET 11 SDK. The project pins `Ukku.Runtime` 0.3.0 from NuGet.
+Run these commands from the directory containing `Inventory.csproj`.
 
 ```sh
-dotnet run -- inventory
-dotnet run -- catalog
+dotnet build
+dotnet run --no-build -- check
 ```
 
-### Approve one export
+The tests use synthetic decisions and records. They run without a license,
+a sandbox or a running validator. They cover reads, ownership checks, a
+changed operation ID, expiry, failed validation and concurrent redemptions.
 
-Run the sample approval checks without credentials.
+## Configure a protected read
+
+On the authenticated activation page, generate an enrollment key and choose
+**Download ukku.json**. Mount this private file read-only on the backend.
+Give each replica a unique stable ID and private persistent storage. The
+managed SDK creates the replica key and renews its lease until shutdown.
+Keep the same state and ID across restarts.
+
+Grant the indicated scope to both the license and the corresponding API key.
+Leave one-time authorization optional for these reads. Put only the key
+value in each private key file. Use a separate publishable catalog key
+without browser-origin or per-IP restrictions for this command-line client.
+
+| Command | Key file | Key kind | Scope |
+| --- | --- | --- | --- |
+| `inventory` | `consumer.key` | Secret | `inventory:read` |
+| `catalog` | `catalog.key` | Publishable | `catalog:read` |
+| `report` | `consumer.key` | Secret | `reports:read` |
+
+Replace the paths and replica ID below. The key directory defaults to the
+current directory. Set `UKKU_CREDENTIALS` separately to the activation file.
+Keep all keys, credentials and state outside the source tree.
 
 ```sh
-dotnet run -- check
+export UKKU_EXAMPLE_BUNDLE_DIR="$HOME/.config/ukku/inventory"
+export UKKU_CREDENTIALS="$UKKU_EXAMPLE_BUNDLE_DIR/ukku.json"
+export UKKU_INSTANCE_ID=inventory-a
+export UKKU_STATE_DIR="$HOME/.local/state/ukku/inventory"
+
+dotnet run --no-build -- inventory
+dotnet run --no-build -- catalog
+dotnet run --no-build -- report
 ```
 
-Connect [Exports.cs](Exports.cs) to your [HTTPS export routes](../README.md#approve-one-export).
-Supply an authenticated user and a stored, authorized selection. Reject duplicate
-headers, limit approvals per user and queue each export ID at most once.
-Send the returned cache and retry headers. Keep tokens out of logs.
+An allowed inventory read prints the following CSV.
+
+```csv
+SKU,Quantity
+A100,12
+```
+
+The catalog prints only `SKU` and `A100` on separate lines. The report
+prints `{"report":"ready"}`. On denial, missing input or validation failure
+the command exits nonzero and prints no protected data.
+
+## Online and Outpost settings
+
+Use the same commands in either mode. Authenticated activation supplies the
+default HTTPS origin and response keys in `ukku.json`. Leave URL and trust
+overrides unset. For Outpost, save `license.json` separately for **Export for
+Outpost** and have the operator keep the matching signed policy snapshot
+current. Validation failures stop the command. It never switches validators.
+
+For a private CA, set `UKKU_VALIDATOR_CA_FILE` to the CA certificate in PEM
+format. Keep certificate and hostname verification enabled. For an approved
+alternative, set `UKKU_VALIDATOR_URL` to the exact HTTPS origin without a
+trailing slash. For a new Outpost origin the operator runs
+`ukku-outpost authorize-url LICENSE_ID URL` on the trusted host with the
+active license version ID. Set `UKKU_VALIDATOR_APPROVAL` to that output
+alongside the URL. Restart after changes. Remove both variables to restore
+the default.
+
+For manual response key provisioning or rotation, obtain the public JSON
+from the ukku administrator through an authenticated channel separate from the validation service. For Outpost, the operator uses `ukku-outpost response-jwks`
+on the trusted host and checks the keys against the verified license. Set
+`UKKU_RUNTIME_RESPONSE_JWKS` to the JSON and restart. Never discover trust
+from a validation response.
+
+## Approve one export
+
+Mount the two handlers in an authenticated HTTPS application. Start the
+managed runtime once, share it across requests and close it after draining.
+Use a separate publishable key with the storefront's allowed origin and
+**Require one-time authorization**. Grant `exports:create` to the key and
+license.
+
+1. Check access to the selected SKU. Save it with a unique server-generated
+   export ID, owner, consumer, key and browser context. On both requests,
+   take the user from the session, the consumer from trusted application
+   state, the key from `X-API-Key`, the origin from `Origin` and the address
+   from the connection or a trusted proxy. Reject missing or duplicate
+   headers and never accept a replacement selection.
+2. On `POST /exports/authorize`, use the saved export ID as the operation ID.
+   The example limits each user to one approval attempt per minute. The
+   SDK checks the issuance response and returns a token valid for 60 seconds.
+   Send it with `Cache-Control: no-store`. Keep it in memory and out of logs,
+   prompts and URLs. Issuing the token starts no work.
+3. On `POST /exports`, read the token from `X-Export-Token`. Recheck ownership
+   and redeem it with the original context. Only success queues the saved SKU.
+   If a response is lost, check job status before requesting another token.
+
+The handlers store jobs and rate limits in process memory. In production,
+use a shared durable store with a unique constraint on the export ID and
+an atomic enqueue operation. Keep the token out of persistent storage.
+
+For help adapting this project, use the [ukku integration skill](https://ukku.io/SKILL.md).

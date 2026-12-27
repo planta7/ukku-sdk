@@ -1,105 +1,129 @@
-from http.client import HTTPConnection
-from http.server import HTTPServer
-import json
-import threading
 import unittest
-from unittest.mock import Mock
+from dataclasses import replace
+from threading import Event, Thread
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from ukku_runtime import Decision, RuntimeClient
-from exports import ApprovedExport, ExportApp, export_handler
+from exports import Exports, Request, Session
+
+
+class Denied(Exception):
+    decision = SimpleNamespace(reason="denied")
+
+
+class Approvals:
+    def __init__(self):
+        self.issued = None
+        self.expired = False
+        self.empty = False
+        self.offline = False
+        self.usage = 0
+        self.redemptions = 0
+        self.entered = Event()
+        self.resume = Event()
+        self.resume.set()
+
+    def issue(self, key, scope, *, expires_in, **context):
+        if self.offline:
+            raise ConnectionError
+        if context["origin"] != "https://shop.example" or key != "storefront":
+            raise Denied
+        self.issued = (key, scope, expires_in, context)
+        return SimpleNamespace(token="" if self.empty else "sample")
+
+    def redeem(self, key, scope, *, token, **context):
+        self.redemptions += 1
+        self.entered.set()
+        if not self.resume.wait(3) or self.offline:
+            raise ConnectionError
+        if self.expired or token != "sample" or self.issued != (key, scope, 60, context):
+            raise Denied
+        self.usage += 1
 
 
 class ExportTests(unittest.TestCase):
     def setUp(self):
-        self.client = Mock(spec=RuntimeClient)
-        self.app = Mock(spec=ExportApp)
-        self.app.authenticate.return_value = "owner"
-        self.app.approved_export.return_value = ApprovedExport("export-1", "owner", "store")
-        server = HTTPServer(("127.0.0.1", 0), export_handler(self.client, self.app))
-        self.address = server.server_address
-        worker = threading.Thread(target=server.serve_forever, args=(0.01,))
-        worker.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(worker.join)
-        self.addCleanup(server.shutdown)
+        self.enterContext(patch("exports.AccessDeniedError", Denied))
+        self.runtime = Approvals()
+        self.service = Exports(SimpleNamespace(authorizations=self.runtime))
+        self.owner = Session("alice", "customer")
+        skus = ["A100"]
+        self.id = self.service.save(self.owner, skus)
+        skus[0] = "changed"
+        self.request = Request(
+            self.owner, self.id, "storefront", "https://shop.example", "192.0.2.1"
+        )
 
-    def send(self, status, *, approve=False, token=None, origin="https://shop.example"):
-        headers = {"X-API-Key": "example", "X-Forwarded-For": "192.0.2.99"}
-        if origin:
-            headers["Origin"] = origin
-        if token:
-            headers["X-Export-Token"] = token
-        conn = HTTPConnection(*self.address, timeout=3)
-        self.addCleanup(conn.close)
-        conn.request("POST", "/exports/authorize" if approve else "/exports", headers=headers)
-        response = conn.getresponse()
-        self.assertEqual(response.status, status)
-        self.assertEqual(response.headers["Cache-Control"], "no-store")
-        if status == 429:
-            self.assertEqual(response.headers["Retry-After"], "2")
-        body = response.read()
-        if status == 200:
-            return json.loads(body)["token"]
-        self.assertEqual(body, b"")
+    def test_once_only(self):
+        reply = self.service.authorize(self.request)
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(reply.headers, {"Cache-Control": "no-store"})
+        self.assertEqual(
+            self.runtime.issued,
+            ("storefront", "exports:create", 60, dict(
+                operation_id=self.id, origin="https://shop.example",
+                client_ip="192.0.2.1", consumer_id="customer",
+            )),
+        )
+        self.assertEqual(self.runtime.usage, 0)
+        record = self.service._records[self.id]
+        self.assertFalse(record.queued)
+        another = replace(self.request, export_id=self.service.save(self.owner, ["B200"]))
+        self.assertEqual(self.service.authorize(another).status, 429)
 
-    def test_check_owner_and_browser_before_validation(self):
-        self.send(403, approve=True, origin=None)
-        self.send(403, approve=True, origin="null")
-        self.send(403)
-        self.app.authenticate.return_value = None
-        self.send(401, approve=True)
-        self.app.authenticate.return_value = "other"
-        self.send(403, approve=True)
-        self.send(403, token="sample")
-        self.app.authenticate.return_value = "owner"
-        self.app.approved_export.return_value = ApprovedExport("export-1", "owner", "")
-        self.send(403, approve=True)
-        self.client.validate.assert_not_called()
-        self.app.enqueue_once.assert_not_called()
+        self.runtime.resume.clear()
+        responses = []
+        thread = Thread(target=lambda: responses.append(self.service.submit(self.request, reply.token)))
+        thread.start()
+        try:
+            self.assertTrue(self.runtime.entered.wait(3))
+            self.assertEqual(self.service.submit(self.request, reply.token).status, 409)
+        finally:
+            self.runtime.resume.set()
+            thread.join()
+        self.assertEqual(responses[0].status, 202)
+        self.assertEqual(self.service.submit(self.request, reply.token).status, 409)
+        self.assertTrue(record.queued)
+        self.assertEqual(record.skus, ("A100",))
+        self.assertEqual(self.runtime.redemptions, 1)
+        self.assertEqual(self.runtime.usage, 1)
 
-    def test_denials_and_unavailable_validation(self):
-        self.client.validate.return_value = Decision(False, "origin_denied")
-        self.send(403, approve=True, origin="https://other.example")
-        self.assertEqual(self.client.validate.call_args.kwargs["origin"], "https://other.example")
-        self.client.validate.return_value = Decision(False, "ip_rate_limited", retry_after_seconds=2)
-        self.send(429, approve=True)
-        self.client.validate.return_value = Decision(False, "authorization_issued")
-        self.send(403, approve=True)
-        self.client.validate.return_value = Decision(True, "valid")
-        self.send(403, approve=True)
-        self.client.validate.side_effect = TimeoutError
-        self.send(503, token="sample")
-        self.app.enqueue_once.assert_not_called()
+    def test_ownership_on_both_calls(self):
+        for request in (
+            replace(self.request, session=Session("bob", "customer")),
+            replace(self.request, session=Session("alice", "other")),
+            replace(self.request, session=Session("alice", "")),
+            replace(self.request, key=""),
+            replace(self.request, origin=""),
+            replace(self.request, ip=""),
+        ):
+            self.assertIn(self.service.authorize(request).status, (401, 403))
+            self.assertIn(self.service.submit(request, "sample").status, (401, 403))
+        self.assertIsNone(self.runtime.issued)
+        self.assertEqual(self.runtime.redemptions, 0)
 
-    def test_only_the_approved_export_can_start_once(self):
-        approved = {}
-        now = 0
+    def test_failed_issue(self):
+        self.runtime.empty = True
+        self.assertEqual(self.service.authorize(self.request).status, 503)
+        self.assertFalse(self.service._records[self.id].queued)
+        self.assertEqual(self.runtime.usage, 0)
 
-        def validate(key, *, operation_id, **options):
-            if options.get("issue_authorization_seconds") == 60:
-                token = f"sample-{now}"
-                approved[token] = (operation_id, now + 60)
-                return Decision(False, "authorization_issued", authorization_token=token)
-            token = options.get("authorization_token")
-            owner, expiry = approved.get(token, (None, 0))
-            if owner != operation_id or now >= expiry:
-                return Decision(False, "authorization_invalid")
-            del approved[token]
-            return Decision(True, "valid")
-
-        self.client.validate.side_effect = validate
-        context = dict(key_kind="publishable", scope="exports:create", origin="https://shop.example",
-                       client_ip="127.0.0.1", operation_id="export-1", consumer_id="store")
-        expired = self.send(200, approve=True)
-        self.client.validate.assert_called_once_with("example", **context, issue_authorization_seconds=60)
-        now += 60
-        self.send(403, token=expired)
-        token = self.send(200, approve=True)
-        self.app.approved_export.return_value = ApprovedExport("export-2", "owner", "store")
-        self.send(403, token=token)
-        self.app.approved_export.return_value = ApprovedExport("export-1", "owner", "store")
-        self.app.enqueue_once.assert_not_called()
-        self.send(202, token=token)
-        self.client.validate.assert_called_with("example", **context, authorization_token=token)
-        self.send(403, token=token)
-        self.app.enqueue_once.assert_called_once_with("export-1")
+    def test_failed_redemption(self):
+        token = self.service.authorize(self.request).token
+        self.assertEqual(self.service.submit(self.request, "").status, 401)
+        self.assertEqual(self.runtime.redemptions, 0)
+        self.assertEqual(self.service.submit(self.request, "invalid").status, 403)
+        for request in (
+            replace(self.request, export_id=self.service.save(self.owner, ["B200"])),
+            replace(self.request, key="other"),
+            replace(self.request, origin="https://other.example"),
+            replace(self.request, ip="192.0.2.2"),
+        ):
+            self.assertEqual(self.service.submit(request, token).status, 403)
+            self.assertFalse(self.service._records[request.export_id].queued)
+        self.runtime.expired = True
+        self.assertEqual(self.service.submit(self.request, token).status, 403)
+        self.runtime.offline = True
+        self.assertEqual(self.service.submit(self.request, token).status, 503)
+        self.assertFalse(self.service._records[self.id].queued)
+        self.assertEqual(self.runtime.usage, 0)

@@ -6,107 +6,85 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"log"
+	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	ukku "github.com/planta7/ukku-sdk/runtime"
 )
 
-func main() {
+func start(ctx context.Context) (*ukku.Runtime, error) {
+	ca := os.Getenv("UKKU_VALIDATOR_CA_FILE")
+	cert := os.Getenv("UKKU_VALIDATOR_CLIENT_CERT_FILE")
+	key := os.Getenv("UKKU_VALIDATOR_CLIENT_KEY_FILE")
+	if ca == "" && cert == "" && key == "" {
+		return ukku.Start(ctx)
+	}
+	if os.Getenv("UKKU_VALIDATOR_SOCKET") != "" || (cert == "") != (key == "") {
+		return nil, errors.New("use TLS over HTTPS with both client files or neither")
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if ca != "" {
+		pem, err := os.ReadFile(ca)
+		if err != nil {
+			return nil, err
+		}
+		config.RootCAs = x509.NewCertPool()
+		if !config.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, errors.New("invalid CA file")
+		}
+	}
+	if cert != "" {
+		pair, err := tls.LoadX509KeyPair(cert, key)
+		if err != nil {
+			return nil, err
+		}
+		config.Certificates = []tls.Certificate{pair}
+	}
+	return ukku.Start(ctx, ukku.StartOptions{TLS: config})
+}
+
+func run() error {
+	port := os.Getenv("UKKU_EXAMPLE_PORT")
+	if port == "" {
+		port = "8080"
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return err
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx); err != nil {
-		log.Fatal(err)
+	client, err := start(ctx)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Handler: inventory(client), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second}
+	fmt.Printf("Listening on http://%s\n", listener.Addr())
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Serve(listener) }()
+	select {
+	case <-ctx.Done():
+		return server.Shutdown(context.Background())
+	case err := <-stopped:
+		server.Shutdown(context.Background())
+		return err
 	}
 }
 
-func run(ctx context.Context) error {
-	for _, name := range []string{"UKKU_EXAMPLE_PORT", "UKKU_VALIDATOR_URL", "UKKU_EXAMPLE_BUNDLE_DIR", "UKKU_RUNTIME_INSTANCE_ID"} {
-		if strings.TrimSpace(os.Getenv(name)) == "" {
-			return fmt.Errorf("%s is required", name)
-		}
+func main() {
+	if run() != nil {
+		fmt.Fprintln(os.Stderr, "Inventory server failed. Check the port, ukku credentials and validator settings.")
+		os.Exit(1)
 	}
-	port, err := strconv.ParseUint(os.Getenv("UKKU_EXAMPLE_PORT"), 10, 16)
-	if err != nil || port == 0 {
-		return errors.New("invalid UKKU_EXAMPLE_PORT")
-	}
-	origin, err := url.Parse(os.Getenv("UKKU_VALIDATOR_URL"))
-	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil || (origin.Path != "" && origin.Path != "/") || origin.RawQuery != "" || origin.ForceQuery || origin.Fragment != "" {
-		return errors.New("UKKU_VALIDATOR_URL must be an HTTPS origin")
-	}
-	bundle := os.Getenv("UKKU_EXAMPLE_BUNDLE_DIR")
-	replica := filepath.Join(bundle, "replica-a")
-	enrollment, err := ukku.LoadSigner(filepath.Join(bundle, "enrollment.pem"))
-	if err != nil {
-		return errors.New("cannot load enrollment.pem")
-	}
-	instance, err := ukku.LoadSigner(filepath.Join(replica, "instance.pem"))
-	if err != nil {
-		return errors.New("cannot load replica-a/instance.pem")
-	}
-	cfg := ukku.Config{
-		ValidatorURL:     origin.String(),
-		LicenseFile:      filepath.Join(bundle, "license.json"),
-		InstanceID:       os.Getenv("UKKU_RUNTIME_INSTANCE_ID"),
-		EnrollmentSigner: enrollment,
-		InstanceSigner:   instance,
-		State:            ukku.FileStateStore{Path: filepath.Join(replica, "lease.json")},
-	}
-	if path := os.Getenv("UKKU_VALIDATOR_CA_FILE"); path != "" {
-		pem, err := os.ReadFile(path)
-		roots := x509.NewCertPool()
-		if err != nil || !roots.AppendCertsFromPEM(pem) {
-			return errors.New("cannot load UKKU_VALIDATOR_CA_FILE")
-		}
-		cfg.TLS = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-	}
-	client, err := ukku.NewClient(cfg)
-	if err != nil {
-		return errors.New("cannot initialize ukku runtime")
-	}
-	defer client.CloseIdleConnections()
-	startup, cancel := context.WithTimeout(ctx, 10*time.Second)
-	_, err = client.EnsureLease(startup)
-	cancel()
-	if err != nil {
-		return errors.New("cannot obtain ukku lease")
-	}
-	server := &http.Server{
-		Addr:        fmt.Sprintf("127.0.0.1:%d", port),
-		Handler:     routes(client.Validate, http.HandlerFunc(listInventory)),
-		ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
-	}
-	maintenance, stop := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- client.MaintainLease(maintenance); close(done) }()
-	served := make(chan error, 1)
-	go func() { served <- server.ListenAndServe() }()
-	select {
-	case <-ctx.Done():
-	case <-done:
-		err = errors.New("lease maintenance stopped")
-	case err = <-served:
-	}
-	drain, finish := context.WithTimeout(context.Background(), 15*time.Second)
-	defer finish()
-	drainErr := server.Shutdown(drain)
-	stop()
-	<-done
-	if drainErr != nil {
-		return errors.Join(err, drainErr)
-	}
-	release, end := context.WithTimeout(context.Background(), 5*time.Second)
-	defer end()
-	if client.Release(release) != nil {
-		return errors.Join(err, errors.New("lease release failed"))
-	}
-	return err
 }

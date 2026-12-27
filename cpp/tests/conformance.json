@@ -1,5 +1,29 @@
 {
   "version": "2026-12-12",
+  "outpost": {
+    "issuer_key": "-kg0FH9uaQw2k-_2EzYEZAPNiuKhTzGzxAc1hWkjlWU",
+    "validator_url": "https://outpost.example",
+    "response_jwks": {
+      "keys": [
+        {
+          "kid": "site",
+          "crv": "Ed25519",
+          "x": "GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE",
+          "kty": "OKP",
+          "alg": "Ed25519",
+          "use": "sig"
+        }
+      ]
+    },
+    "license": {
+      "version": "ukku-signed-envelope/v1",
+      "algorithm": "Ed25519",
+      "key_id": "root",
+      "payload": "eyJ2ZXJzaW9uIjoidWtrdS1saWNlbnNlLXBheWxvYWQvdjEiLCJpZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsImxpY2Vuc2VfbGluZWFnZV9pZCI6IjIyMjIyMjIyLTIyMjItNDIyMi04MjIyLTIyMjIyMjIyMjIyMiIsImVudmlyb25tZW50Ijoic2FuZGJveCIsIm1vZGUiOiJvdXRwb3N0IiwidmFsaWRhdG9yX3VybHMiOlsiaHR0cHM6Ly9vdXRwb3N0LmV4YW1wbGUiLCJodHRwczovL2JhY2t1cC5leGFtcGxlOjg0NDMiXSwiZGVwbG95bWVudF9hdXRoZW50aWNhdGlvbiI6eyJrZXlfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJ0aHVtYnByaW50IjoiOXhNeFdxUlhWUGZ3SWJ5WW1HZjNHYWpyeUdlSU9WUzJ6RjY1RGhfSW55ZyIsInB1YmxpY19qd2siOnsiY3J2IjoiRWQyNTUxOSIsIngiOiJSUWlnZXFsQmNIOC1zdHVVeUlsNmdMTEJHWFIydHQ0aE9zSnozMzJHeFA4Iiwia3R5IjoiT0tQIn19LCJ1a2t1X3RydXN0Ijp7InJ1bnRpbWVfcmVzcG9uc2Vfc2lnbmluZ19rZXlzIjpbeyJrZXlfaWQiOiJzaXRlIiwicHVibGljX2p3ayI6eyJjcnYiOiJFZDI1NTE5IiwieCI6IkdYOXJJLUZzaFRMR3E4ZzQtczFlcDRtLURIYXlrZ00wQTV2Nml6MDJqV0UiLCJrdHkiOiJPS1AifX1dfX0",
+      "signature": "eTo8IAMUqeryYaw-F0FjR6Fi0ACUXkMvmzsq1H2-xc27pIuaEinSLKmPrQ6Bhk3Jrs0WE6q5A-_o2qAF1y_WBw"
+    },
+    "approval": "site:QXQ5fBHnlpmPpIBYZ56lvScS6phPBF6dV9e1vOPajMGB5-jjuVIPiPbM40kFmvRzwjuHqUbQ0gbaJ21oj4WhAw"
+  },
   "runtime": {
     "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     "public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",

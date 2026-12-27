@@ -2,127 +2,149 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"errors"
+	"net/netip"
 	"testing"
-	"time"
 
 	ukku "github.com/planta7/ukku-sdk/runtime"
 )
 
-type exportApp struct {
-	user   string
-	job    ApprovedExport
-	queued []string
+type fakeAuthorizer struct {
+	issued                         ukku.Authorization
+	failure                        error
+	empty, expired                 bool
+	issueCalls, redeemCalls, usage int
+	entered, release               chan struct{}
 }
 
-func (a *exportApp) Authenticate(*http.Request) string            { return a.user }
-func (a *exportApp) ApprovedExport(string) (ApprovedExport, bool) { return a.job, true }
-func (a *exportApp) EnqueueOnce(id string) error {
-	a.queued = append(a.queued, id)
+func (c *fakeAuthorizer) IssueAuthorization(_ context.Context, a ukku.Authorization, seconds int64) (ukku.Approval, error) {
+	c.issueCalls++
+	if seconds != 60 || a.Scope != "exports:create" || a.APIKey != "storefront" || a.Context.Origin != "https://shop.example" ||
+		a.Context.ClientIP.String() != "192.0.2.1" || a.Context.ConsumerID != "customer" {
+		return ukku.Approval{}, ukku.ErrAccessDenied
+	}
+	if c.failure != nil || c.empty {
+		return ukku.Approval{}, c.failure
+	}
+	c.issued = a
+	return ukku.Approval{Token: "sample"}, nil
+}
+func (c *fakeAuthorizer) RedeemAuthorization(_ context.Context, a ukku.Authorization, token string) error {
+	c.redeemCalls++
+	if c.entered != nil {
+		close(c.entered)
+		<-c.release
+	}
+	if c.failure != nil {
+		return c.failure
+	}
+	if c.expired || token != "sample" || a.OperationID != c.issued.OperationID || a.Scope != c.issued.Scope ||
+		a.APIKey != c.issued.APIKey || a.Context.Origin != c.issued.Context.Origin ||
+		a.Context.ClientIP != c.issued.Context.ClientIP || a.Context.ConsumerID != c.issued.Context.ConsumerID {
+		return ukku.ErrAccessDenied
+	}
+	c.usage++
 	return nil
 }
 
-func TestExport(t *testing.T) {
-	app := &exportApp{job: ApprovedExport{"export-1", "owner", "store"}}
-	now, calls := 0, 0
-	var approvedID string
-	var expires int
-	handler := exportHandler(func(_ context.Context, req ukku.ValidationRequest) (ukku.Decision, error) {
-		calls++
-		if req.APIKey != "example" || req.Scope != "exports:create" || req.KeyKind != "publishable" ||
-			req.ConsumerID != "store" || req.OperationID != app.job.ID {
-			t.Fatal("unexpected export request")
-		}
-		if req.Origin != "https://shop.example" {
-			return ukku.Decision{Reason: "origin_denied"}, nil
-		}
-		if req.ClientIP.String() == "192.0.2.2" {
-			return ukku.Decision{Reason: "ip_rate_limited", RetryAfter: 2 * time.Second}, nil
-		}
-		if req.ClientIP.String() != "192.0.2.1" {
-			t.Fatal("wrong client address")
-		}
-		if req.IssueAuthorizationSeconds != 0 {
-			if req.IssueAuthorizationSeconds != 60 || req.AuthorizationToken != "" {
-				t.Fatal("invalid issuance")
-			}
-			approvedID, expires = req.OperationID, now+60
-			return ukku.Decision{Reason: "authorization_issued", AuthorizationToken: "sample"}, nil
-		}
-		if req.AuthorizationToken == "timeout" {
-			return ukku.Decision{Valid: true}, context.DeadlineExceeded
-		}
-		if req.AuthorizationToken != "sample" || req.OperationID != approvedID || now >= expires {
-			return ukku.Decision{Reason: "authorization_invalid"}, nil
-		}
-		approvedID = ""
-		return ukku.Decision{Valid: true, Reason: "valid"}, nil
-	}, app)
+func fixture() (*Exports, *fakeAuthorizer, ExportRequest) {
+	client := &fakeAuthorizer{}
+	service := NewExports(client)
+	owner := Session{"alice", "customer"}
+	skus := []string{"A100"}
+	id := service.Save(owner, skus)
+	skus[0] = "changed"
+	return service, client, ExportRequest{owner, id, "storefront", "https://shop.example", netip.MustParseAddr("192.0.2.1")}
+}
 
-	origin, peer := "https://shop.example", "192.0.2.1:1234"
-	send := func(path, token string, status int) {
-		t.Helper()
-		req := httptest.NewRequest("POST", path, nil)
-		req.RemoteAddr = peer
-		req.Header.Set("X-Forwarded-For", "192.0.2.99")
-		req.Header.Set("X-API-Key", "example")
-		if origin != "" {
-			req.Header.Set("Origin", origin)
+func TestSingleExport(t *testing.T) {
+	s, c, r := fixture()
+	ctx := t.Context()
+	issued := s.Authorize(ctx, r)
+	record := s.records[r.ID]
+	if issued.Status != 200 || issued.Token == "" || issued.CacheControl != "no-store" || record.queued || c.usage != 0 || c.issued.OperationID != r.ID {
+		t.Fatal("invalid issue")
+	}
+	second := r
+	second.ID = s.Save(r.Session, []string{"B200"})
+	if s.Authorize(ctx, second).Status != 429 || c.issueCalls != 1 {
+		t.Fatal("missing per-user limit")
+	}
+	c.entered = make(chan struct{})
+	c.release = make(chan struct{})
+	result := make(chan ExportReply)
+	go func() { result <- s.Submit(ctx, r, issued.Token) }()
+	<-c.entered
+	if s.Submit(ctx, r, issued.Token).Status != 409 {
+		t.Fatal("concurrent job accepted")
+	}
+	close(c.release)
+	if (<-result).Status != 202 || !record.queued || record.skus[0] != "A100" {
+		t.Fatal("wrong job")
+	}
+	if s.Submit(ctx, r, issued.Token).Status != 409 || c.redeemCalls != 1 || c.usage != 1 {
+		t.Fatal("replay")
+	}
+}
+
+func TestExportOwnership(t *testing.T) {
+	for _, change := range []func(*ExportRequest){
+		func(r *ExportRequest) { r.Session.User = "bob" },
+		func(r *ExportRequest) { r.Session.Consumer = "other" },
+		func(r *ExportRequest) { r.Session.Consumer = "" },
+		func(r *ExportRequest) { r.Key = "" },
+		func(r *ExportRequest) { r.Origin = "" },
+		func(r *ExportRequest) { r.IP = netip.Addr{} },
+	} {
+		s, c, r := fixture()
+		change(&r)
+		if s.Authorize(t.Context(), r).Status < 400 || s.Submit(t.Context(), r, "sample").Status < 400 || c.issueCalls+c.redeemCalls != 0 {
+			t.Fatal("invalid caller reached validator")
 		}
-		if token != "" {
-			req.Header.Set("X-Export-Token", token)
-		}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
-		if w.Code != status || w.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("%s returned %d, want %d", path, w.Code, status)
-		}
-		if status == 200 {
-			var reply struct{ Token string }
-			if json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.Token != "sample" {
-				t.Fatal("missing token")
+	}
+}
+
+func TestExportFailures(t *testing.T) {
+	for _, scenario := range []string{"operation", "key", "origin", "ip", "expired", "missing", "invalid", "unavailable"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, c, r := fixture()
+			token := s.Authorize(t.Context(), r).Token
+			want := 403
+			switch scenario {
+			case "operation":
+				r.ID = s.Save(r.Session, []string{"B200"})
+			case "key":
+				r.Key = "other"
+			case "origin":
+				r.Origin = "https://other.example"
+			case "ip":
+				r.IP = netip.MustParseAddr("192.0.2.2")
+			case "expired":
+				c.expired = true
+			case "missing":
+				token = ""
+				want = 401
+			case "invalid":
+				token = "invalid"
+			case "unavailable":
+				c.failure = errors.New("offline")
+				want = 503
 			}
-		} else if w.Body.Len() != 0 {
-			t.Fatal("unexpected body")
+			if s.Submit(t.Context(), r, token).Status != want || c.usage != 0 || s.records[r.ID].queued || s.records[r.ID].busy {
+				t.Fatal("failed redemption started work")
+			}
+		})
+	}
+}
+
+func TestIssueFailures(t *testing.T) {
+	for _, problem := range []error{nil, errors.New("unavailable"), ukku.ErrRateLimit, ukku.ErrAccessDenied} {
+		s, c, r := fixture()
+		c.empty = true
+		c.failure = problem
+		reply := s.Authorize(t.Context(), r)
+		if reply.Status < 400 || reply.Token != "" || c.usage != 0 || s.records[r.ID].queued {
+			t.Fatal("failed issue returned access")
 		}
-		if status == 429 && w.Header().Get("Retry-After") != "2" {
-			t.Fatal("missing retry interval")
-		}
-	}
-	const approve, start = "/exports/authorize", "/exports"
-	send(approve, "", 401)
-	app.user = "other"
-	send(approve, "", 403)
-	app.user, origin = "owner", ""
-	send(approve, "", 403)
-	origin = "https://shop.example"
-	send(start, "", 403)
-	if calls != 0 {
-		t.Fatal("validation before access checks")
-	}
-	origin = "https://other.example"
-	send(approve, "", 403)
-	origin, peer = "https://shop.example", "192.0.2.2:1234"
-	send(approve, "", 429)
-	peer = "192.0.2.1:1234"
-	send(approve, "", 200)
-	now += 60
-	send(start, "sample", 403)
-	send(approve, "", 200)
-	app.job.ID = "export-2"
-	send(start, "sample", 403)
-	app.job.ID, app.user = "export-1", "other"
-	send(start, "sample", 403)
-	app.user = "owner"
-	send(start, "timeout", 503)
-	if len(app.queued) != 0 {
-		t.Fatal("premature export")
-	}
-	send(start, "sample", 202)
-	send(start, "sample", 403)
-	if len(app.queued) != 1 || app.queued[0] != "export-1" {
-		t.Fatal("expected one export")
 	}
 }

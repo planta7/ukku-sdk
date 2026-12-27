@@ -1,98 +1,120 @@
-import assert from 'node:assert/strict'
-import { once } from 'node:events'
-import { createServer } from 'node:http'
-import test from 'node:test'
-import { exportHandler } from './exports.ts'
+import assert from "node:assert/strict";
+import test from "node:test";
+import { AccessDeniedError } from "@ukku/runtime";
+import { Exports } from "./exports.ts";
 
-test('only the owner can redeem a current approval for the same export', async () => {
-  let user: string | undefined
-  let job = { id: 'export-1', ownerId: 'owner', consumerId: 'store' }
-  let now = 0
-  let checks = 0
-  let queued = 0
-  const tokens = new Map<string, { id: string, expires: number }>()
-  await using server = createServer(exportHandler({
-    async validate(input) {
-      checks++
-      assert.equal(input.keyKind, 'publishable')
-      assert.equal(input.apiKey, 'example')
-      assert.equal(input.scope, 'exports:create')
-      assert.equal(input.consumerId, 'store')
-      assert.equal(input.clientIP, '127.0.0.1')
-      if (input.origin !== 'https://shop.example') return { valid: false, reason: 'origin_denied' }
-      if (now === 1) return { valid: false, reason: 'ip_rate_limited', retryAfterSeconds: 2 }
-      if (input.issueAuthorizationSeconds) {
-        assert.equal(input.issueAuthorizationSeconds, 60)
-        assert.equal(input.authorizationToken, undefined)
-        const token = 'sample-' + checks
-        tokens.set(token, { id: input.operationId!, expires: now + 60 })
-        return { valid: false, reason: 'authorization_issued', authorization_token: token }
-      }
-      if (input.authorizationToken === 'timeout') throw new Error('Unavailable')
-      const token = input.authorizationToken!
-      const approval = tokens.get(token)
-      if (!approval || approval.expires <= now || approval.id !== input.operationId) {
-        return { valid: false, reason: 'authorization_invalid' }
-      }
-      tokens.delete(token)
-      return { valid: true, reason: 'valid' }
-    },
-  }, {
-    async authenticate() { return user },
-    async approvedExport() { return job },
-    async enqueueOnce(id) { assert.equal(id, 'export-1'); queued++ },
-  }))
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const address = server.address()
-  assert(address && typeof address !== 'string')
-  const url = `http://127.0.0.1:${address.port}/exports`
-  async function send(approve: boolean, token = '', origin = 'https://shop.example') {
-    const response = await fetch(url + (approve ? '/authorize' : ''), {
-      method: 'POST',
-      headers: { 'X-API-Key': 'example', 'X-Export-Token': token, 'X-Forwarded-For': '192.0.2.1',
-        ...(origin && { Origin: origin }) },
-    })
-    assert.equal(response.headers.get('Cache-Control'), 'no-store')
-    return response
-  }
-  async function issue() {
-    const response = await send(true)
-    assert.equal(response.status, 200)
-    const result = await response.json() as { token: string }
-    return result.token
+function denied() {
+  return Object.create(AccessDeniedError.prototype, { decision: { value: { reason: "denied" } } });
+}
+
+class Approvals {
+  issued?: object;
+  expired = false;
+  empty = false;
+  offline = false;
+  usage = 0;
+  redemptions = 0;
+
+  async issue({ expiresIn, ...context }: { expiresIn: number }) {
+    if (this.offline) throw new Error("offline");
+    if (expiresIn !== 60) throw denied();
+    this.issued = context;
+    return { token: this.empty ? "" : "sample" };
   }
 
-  assert.equal((await send(true)).status, 401)
-  user = 'other'
-  assert.equal((await send(true)).status, 403)
-  user = 'owner'
-  assert.equal((await send(true, '', '')).status, 403)
-  assert.equal((await send(true, '', 'null')).status, 403)
-  job = { ...job, consumerId: '' }
-  assert.equal((await send(true)).status, 403)
-  job = { ...job, consumerId: 'store' }
-  assert.equal((await send(false)).status, 403)
-  assert.equal(checks, 0)
-  assert.equal((await send(true, '', 'https://other.example')).status, 403)
-  now = 1
-  const limited = await send(true)
-  assert.equal(limited.status, 429)
-  assert.equal(limited.headers.get('Retry-After'), '2')
-  now = 3
-  const expired = await issue()
-  now += 60
-  assert.equal((await send(false, expired)).status, 403)
-  const token = await issue()
-  job = { ...job, id: 'export-2' }
-  assert.equal((await send(false, token)).status, 403)
-  job = { ...job, id: 'export-1' }
-  user = 'other'
-  assert.equal((await send(false, token)).status, 403)
-  user = 'owner'
-  assert.equal((await send(false, 'timeout')).status, 503)
-  assert.equal(queued, 0)
-  assert.equal((await send(false, token)).status, 202)
-  assert.equal((await send(false, token)).status, 403)
-  assert.equal(queued, 1)
-})
+  async redeem({ token, ...context }: { token: string }) {
+    this.redemptions++;
+    if (this.offline) throw new Error("offline");
+    if (this.expired || token !== "sample" || JSON.stringify(context) !== JSON.stringify(this.issued)) {
+      throw denied();
+    }
+    this.usage++;
+  }
+}
+
+function fixture() {
+  const runtime = new Approvals();
+  const service = new Exports({ authorizations: runtime });
+  const session = { user: "alice", consumer: "customer" };
+  const skus = ["A100"];
+  const id = service.save(session, skus);
+  skus[0] = "changed";
+  const request = { session, id, key: "storefront", origin: "https://shop.example", ip: "192.0.2.1" };
+  return { runtime, service, request };
+}
+
+test("one approval queues the saved selection exactly once", async () => {
+  const { runtime, service, request } = fixture();
+  const reply = await service.authorize(request);
+  assert.equal(reply.status, 200);
+  assert.equal(reply.headers?.["Cache-Control"], "no-store");
+  assert.ok(reply.token);
+  assert.deepEqual(runtime.issued, {
+    apiKey: "storefront", scope: "exports:create", operationId: request.id,
+    origin: request.origin, clientIp: request.ip, consumerId: "customer",
+  });
+  assert.equal(runtime.usage, 0);
+  assert.equal(service.job(request.id), undefined);
+  const second = { ...request, id: service.save(request.session, ["B200"]) };
+  assert.equal((await service.authorize(second)).status, 429);
+
+  const submissions = await Promise.all([
+    service.submit(request, reply.token),
+    service.submit(request, reply.token),
+  ]);
+  assert.deepEqual(submissions.map((r) => r.status), [202, 409]);
+  assert.equal((await service.submit(request, reply.token)).status, 409);
+  assert.equal(runtime.usage, 1);
+  assert.equal(runtime.redemptions, 1);
+  assert.deepEqual(service.job(request.id), ["A100"]);
+});
+
+test("ownership and browser context required on both requests", async () => {
+  const { runtime, service, request } = fixture();
+  for (const change of [
+    { session: { ...request.session, user: "bob" } },
+    { session: { ...request.session, consumer: "other" } },
+    { session: { ...request.session, consumer: "" } },
+    { key: "" }, { origin: "" }, { ip: "" },
+  ]) {
+    const altered = { ...request, ...change };
+    assert.ok([401, 403].includes((await service.authorize(altered)).status));
+    assert.ok([401, 403].includes((await service.submit(altered, "sample")).status));
+  }
+  assert.equal(runtime.issued, undefined);
+  assert.equal(runtime.redemptions, 0);
+});
+
+test("an empty approval or unavailable validator denies access", async () => {
+  for (const problem of ["empty", "offline"] as const) {
+    const { runtime, service, request } = fixture();
+    runtime[problem] = true;
+    const reply = await service.authorize(request);
+    assert.equal(reply.status, 503);
+    assert.equal(reply.token, undefined);
+    assert.equal(runtime.usage, 0);
+    assert.equal(service.job(request.id), undefined);
+  }
+});
+
+test("failed redemption never starts a job", async () => {
+  const { runtime, service, request } = fixture();
+  const { token } = await service.authorize(request);
+  assert.equal((await service.submit(request)).status, 401);
+  assert.equal(runtime.redemptions, 0);
+  assert.equal((await service.submit(request, "invalid")).status, 403);
+  for (const change of [
+    { id: service.save(request.session, ["B200"]) },
+    { key: "other" }, { origin: "https://other.example" }, { ip: "192.0.2.2" },
+  ]) {
+    const altered = { ...request, ...change };
+    assert.equal((await service.submit(altered, token)).status, 403);
+    assert.equal(service.job(altered.id), undefined);
+  }
+  runtime.expired = true;
+  assert.equal((await service.submit(request, token)).status, 403);
+  runtime.offline = true;
+  assert.equal((await service.submit(request, token)).status, 503);
+  assert.equal(runtime.usage, 0);
+  assert.equal(service.job(request.id), undefined);
+});

@@ -1,56 +1,42 @@
 #include <ukku/runtime.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-
-using namespace ukku::runtime;
-
-int authorize(RuntimeClient& client, const std::string& api_key,
-              const std::string& required_scope) {
-    try {
-        const auto decision = client.validate({api_key, required_scope, {}, {}});
-        if (!decision.valid) {
-            return decision.reason == "rate_limited" ? 429 : 403;
-        }
-        // Execute the protected operation only after a verified acceptance.
-        std::cout << "Access granted\n";
-        return 200;
-    } catch (const std::exception&) {
-        return 503;
-    }
-}
+#include <string>
+#include <string_view>
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::cerr << "Usage: ukku_runtime_example VALIDATOR_URL BUNDLE_DIR CA_FILE REQUIRED_SCOPE\n";
-        return 1;
+    if (argc != 2 || std::string_view(argv[1]).find_first_not_of(" \t\r\n") == std::string_view::npos) {
+        std::cerr << "Usage: authorize SCOPE\n";
+        return 2;
     }
     try {
-        const std::filesystem::path bundle = argv[2];
-        const auto replica = bundle / "replica-a";
-        Config config;
-        config.validator_url = argv[1];
-        config.tls.ca_file = argv[3];
-        config.license_file = bundle / "license.json";
-        config.enrollment_signer = load_signer(bundle / "enrollment.pem");
-        config.instance_signer = load_signer(replica / "instance.pem");
-        config.instance_id = "replica-a";
-        config.state = std::make_shared<FileStateStore>(replica / "lease.json");
-        std::string api_key;
-        std::ifstream credential(bundle / "consumer.key");
-        if (!std::getline(credential, api_key) || api_key.empty()) {
-            std::cerr << "Consumer credential is unavailable\n";
+        const auto* dir = std::getenv("UKKU_EXAMPLE_BUNDLE_DIR");
+        std::ifstream input(std::filesystem::path(dir ? dir : ".") / "consumer.key");
+        std::string key, extra;
+        if (!(input >> key) || input >> extra || input.bad()) {
+            std::cerr << "Missing or unreadable consumer.key.\n";
             return 1;
         }
-        RuntimeClient client(std::move(config));
-        client.ensure_lease();
-        const auto status = authorize(client, api_key, argv[4]);
-        client.release();
-        std::cout << "Authorization status: " << status << '\n';
-        return status == 200 ? 0 : 1;
-    } catch (const std::exception&) {
-        std::cerr << "Authorization is unavailable\n";
+
+        ukku::runtime::StartOptions options{};
+        if (const auto* ca = std::getenv("UKKU_VALIDATOR_CA_FILE"); ca && *ca) {
+            options.tls.ca_file = ca;
+        }
+        auto client = ukku::runtime::start(options);
+        try {
+            client.require({key, argv[1]});
+        } catch (...) {
+            client.close();
+            throw;
+        }
+        client.close();
+        std::cout << "allowed\n";
+        return 0;
+    } catch (...) {
+        std::cerr << "Authorization failed.\n";
         return 1;
     }
 }

@@ -1,56 +1,128 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { RuntimeClient } from '@ukku/runtime'
+import { randomUUID } from "node:crypto";
+import { AccessDeniedError } from "@ukku/runtime";
 
-type ApprovedExport = { id: string, ownerId: string, consumerId: string }
+type Authorization = {
+  apiKey: string;
+  scope: string;
+  operationId: string;
+  origin: string;
+  clientIp: string;
+  consumerId: string;
+};
 
-type Application = {
-  authenticate(request: IncomingMessage): Promise<string | undefined>
-  approvedExport(userId: string): Promise<ApprovedExport | undefined>
-  enqueueOnce(operationId: string): Promise<void>
+type Client = {
+  authorizations: {
+    issue(input: Authorization & { expiresIn: number }): Promise<{ token: string }>;
+    redeem(input: Authorization & { token: string }): Promise<unknown>;
+  };
+};
+
+export type Session = Readonly<{ user: string; consumer: string }>;
+
+export type ExportRequest = Readonly<{
+  session: Session; // Trusted application state.
+  id: string;
+  key: string; // X-API-Key
+  origin: string;
+  ip: string; // Socket peer or verified proxy result.
+}>;
+
+type Selection = {
+  owner: Session;
+  skus: readonly string[];
+  busy: boolean;
+  queued: boolean;
+};
+
+type Reply = {
+  status: number;
+  headers?: Record<string, string>;
+  token?: string;
+};
+
+async function approve(client: Client, request: ExportRequest, token?: string): Promise<Reply> {
+  const context = {
+    apiKey: request.key,
+    scope: "exports:create",
+    operationId: request.id,
+    origin: request.origin,
+    clientIp: request.ip,
+    consumerId: request.session.consumer,
+  };
+  if (token === undefined) {
+    const approval = await client.authorizations.issue({ ...context, expiresIn: 60 });
+    if (!approval.token.trim()) return { status: 503 };
+    return { status: 200, headers: { "Cache-Control": "no-store" }, token: approval.token };
+  }
+  await client.authorizations.redeem({ ...context, token });
+  return { status: 202 };
 }
 
-export function exportHandler(client: Pick<RuntimeClient, 'validate'>, app: Application) {
-  return async (req: IncomingMessage, res: ServerResponse) => {
-    res.setHeader('Cache-Control', 'no-store')
-    const approving = req.url === '/exports/authorize'
-    if (req.method !== 'POST' || (!approving && req.url !== '/exports')) return res.writeHead(404).end()
+export class Exports {
+  #client: Client;
+  #records = new Map<string, Selection>();
+  #lastIssue = new Map<string, number>();
 
+  constructor(client: Client) {
+    this.#client = client;
+  }
+
+  // Save only the SKUs the session has permission to export.
+  save(owner: Session, skus: string[]) {
+    const id = randomUUID();
+    this.#records.set(id, {
+      owner: { ...owner }, skus: Object.freeze([...skus]), busy: false, queued: false,
+    });
+    return id;
+  }
+
+  // Worker view of the in-memory queue.
+  job(id: string) {
+    const record = this.#records.get(id);
+    return record?.queued ? record.skus : undefined;
+  }
+
+  // POST /exports/authorize
+  authorize(request: ExportRequest) {
+    return this.#handle(request);
+  }
+
+  // POST /exports with X-Export-Token
+  async submit(request: ExportRequest, token?: string): Promise<Reply> {
+    if (!token?.trim()) return { status: 401 };
+    return this.#handle(request, token);
+  }
+
+  async #handle(request: ExportRequest, token?: string): Promise<Reply> {
+    const record = this.#records.get(request.id);
+    const { user, consumer } = request.session;
+    if (!user || !request.key) return { status: 401 };
+    if (!record || record.owner.user !== user || !consumer || record.owner.consumer !== consumer
+        || !request.origin || request.origin === "null" || !request.ip) {
+      return { status: 403 };
+    }
+    if (record.busy || record.queued) return { status: 409 };
+    if (token === undefined) {
+      const now = performance.now();
+      const last = this.#lastIssue.get(user);
+      if (last !== undefined && now - last < 60_000) return { status: 429 };
+      this.#lastIssue.set(user, now);
+    }
+
+    // Reserve synchronously before awaiting the validator.
+    record.busy = true;
     try {
-      const user = await app.authenticate(req)
-      if (!user) return res.writeHead(401).end()
-      const job = await app.approvedExport(user)
-      if (!job?.id || job.ownerId !== user || !job.consumerId) return res.writeHead(403).end()
-
-      const keys = req.headersDistinct['x-api-key']
-      const origins = req.headersDistinct.origin
-      const clientIP = req.socket.remoteAddress
-      if (keys?.length !== 1 || !keys[0]) return res.writeHead(401).end()
-      if (origins?.length !== 1 || !origins[0] || origins[0] === 'null' || !clientIP) return res.writeHead(403).end()
-      const tokens = req.headersDistinct['x-export-token']
-      const authorizationToken = tokens?.length === 1 ? tokens[0] : undefined
-      if (!approving && !authorizationToken) return res.writeHead(403).end()
-
-      const decision = await client.validate({
-        apiKey: keys[0], keyKind: 'publishable', scope: 'exports:create',
-        origin: origins[0], clientIP, consumerId: job.consumerId, operationId: job.id,
-        ...(approving ? { issueAuthorizationSeconds: 60 } : { authorizationToken }),
-      })
-      if (decision.reason === 'ip_rate_limited' || decision.reason === 'rate_limited') {
-        if (decision.retryAfterSeconds) res.setHeader('Retry-After', decision.retryAfterSeconds)
-        return res.writeHead(429).end()
+      const reply = await approve(this.#client, request, token);
+      if (reply.status === 202) record.queued = true;
+      return reply;
+    } catch (error) {
+      if (error instanceof AccessDeniedError) {
+        const { reason } = error.decision;
+        return { status: reason === "rate_limited" || reason === "ip_rate_limited" ? 429 : 403 };
       }
-      if (approving) {
-        if (decision.valid || decision.reason !== 'authorization_issued' || !decision.authorization_token) {
-          return res.writeHead(403).end()
-        }
-        return res.writeHead(200, { 'Content-Type': 'application/json' })
-          .end(JSON.stringify({ token: decision.authorization_token }))
-      }
-      if (!decision.valid) return res.writeHead(403).end()
-      await app.enqueueOnce(job.id)
-      return res.writeHead(202).end()
-    } catch {
-      return res.writeHead(503).end()
+      return { status: 503 };
+    } finally {
+      record.busy = false;
     }
   }
 }

@@ -1,3 +1,9 @@
 .gradle/
 .kotlin/
 build/
+.env
+*.key
+*.pem
+ukku.json
+license.json
+.ukku-state/

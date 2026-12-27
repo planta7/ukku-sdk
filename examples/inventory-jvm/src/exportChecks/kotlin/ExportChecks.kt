@@ -1,119 +1,183 @@
-import io.ukku.runtime.Models.ValidationRequestKeyKind
-import io.ukku.runtime.RuntimeClient.Decision
-import java.io.IOException
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 
-private class Request : ExportExchange {
-    var route = "/exports/authorize"
-    var user = "owner"
-    var job = ExportExchange.Approval("export-1", user, "store")
-    var peer = "192.0.2.1"
-    val headers = mutableMapOf(
-        "X-API-Key" to listOf("example"), "Origin" to listOf("https://shop.example"),
-        "X-Forwarded-For" to listOf("192.0.2.99")
-    )
-    val response = mutableMapOf<String, String>()
-    val jobs = mutableListOf<String>()
-    var issued: String? = null
+private typealias Request = KotlinExports.Request
+private typealias Job = KotlinExports.Job
 
-    override fun method() = "POST"
-    override fun path() = route
-    override fun authenticatedUser() = user
-    override fun approvedExport(userId: String) = job
-    override fun headerValues(name: String) = headers[name].orEmpty()
-    override fun peerAddress() = peer
-    override fun enqueueOnce(operationId: String) { jobs.add(operationId) }
-    override fun setResponseHeader(name: String, value: String) { response[name] = value }
-    override fun setTokenBody(token: String) { issued = token }
+private fun denied(block: () -> Unit) {
+    check(runCatching(block).isFailure) { "Unexpected access" }
 }
 
-private fun verify(handle: (ExportExchange, ExportExchange.Validator) -> Int) {
-    val request = Request()
-    var now = 0L
-    var checks = 0
-    val tokens = mutableMapOf<String, Pair<String, Long>>()
-    fun decision(reason: String, token: String? = null, retry: Long? = null) =
-        Decision(reason == "valid", reason, null, null, null, null, retry, token)
+private fun checkReads(readCommand: (String, String, (String, String, Boolean) -> Boolean) -> String) {
+    val outputs = mapOf(
+        "inventory" to "SKU,Quantity\nA100,12",
+        "catalog" to "SKU\nA100",
+        "report" to """{"report":"ready"}""",
+    )
+    for ((command, output) in outputs) {
+        val scope = if (command == "report") "reports:read" else "$command:read"
+        val publishable = command == "catalog"
+        val result = readCommand(command, "fixture") { key, requested, public ->
+            key == "fixture" && scope == requested && public == publishable
+        }
+        check(result == output)
+        denied { readCommand(command, " ") { _, _, _ -> true } }
+        denied { readCommand(command, "fixture") { _, _, public -> public != publishable } }
+        denied { readCommand(command, "fixture") { _, permission, _ -> permission != scope } }
+        denied { readCommand(command, "fixture") { _, _, _ -> false } }
+        denied { readCommand(command, "fixture") { _, _, _ -> error("Validator unavailable") } }
+    }
+    denied { readCommand("unknown", "fixture") { _, _, _ -> true } }
+}
 
-    val validator = ExportExchange.Validator { input ->
-        checks++
-        check(input.apiKey() == "example" && input.keyKind() == ValidationRequestKeyKind.PUBLISHABLE)
-        check(input.scope() == "exports:create" && input.consumerId() == "store")
-        check(input.operationId() == request.job.id() && input.clientIp() == request.peer)
-        val token = input.authorizationToken()
-        when {
-            input.origin() != "https://shop.example" -> decision("origin_denied")
-            input.clientIp() == "192.0.2.2" -> decision("ip_rate_limited", retry = 2)
-            input.issueAuthorizationSeconds() != null -> {
-                check(input.issueAuthorizationSeconds() == 60L && token == null)
-                val issued = "sample-$checks"
-                tokens[issued] = input.operationId() to now + 60
-                decision("authorization_issued", issued)
-            }
-            token == "timeout" -> throw IOException()
-            else -> {
-                val approval = tokens[token]
-                if (approval == null || approval.first != input.operationId() || approval.second <= now) {
-                    decision("authorization_invalid")
-                } else {
-                    tokens.remove(token)
-                    decision("valid")
-                }
+private val owner = Request("alice", "retail", "public-fixture", "https://shop.example", "192.0.2.1")
+
+// Stand in for the SDK at the handlers' boundary. No credentials or network are needed.
+private class Fixture {
+    var allow = true
+    var unavailable = false
+    var emptyToken = false
+    var attempts = 0
+    var issues = 0
+    var redemptions = 0
+    val jobs = ConcurrentLinkedQueue<Job>()
+    val approvals = mutableMapOf<String, String>()
+
+    fun limit(user: String) = user == owner.user && allow
+
+    fun issue(request: Request, id: String): String {
+        attempts++
+        check(!unavailable && request == owner)
+        if (emptyToken) return ""
+        val token = "approval-${++issues}"
+        approvals[token] = id
+        return token
+    }
+
+    fun redeem(request: Request, id: String, token: String) {
+        attempts++
+        check(!unavailable && request == owner && approvals[token] == id)
+        // Leave the token valid here so a replay also tests the application's reservation.
+        redemptions++
+    }
+}
+
+private class Handlers(
+    val save: (Request, List<String>) -> String,
+    val authorize: (Request, String) -> String,
+    val export: (Request, String, String?) -> Unit,
+)
+
+private fun kotlinHandlers(fixture: Fixture): Handlers {
+    val auth = object : KotlinExports.Authorizer {
+        override fun issue(request: Request, id: String) = fixture.issue(request, id)
+        override fun redeem(request: Request, id: String, token: String) = fixture.redeem(request, id, token)
+    }
+    val handlers = KotlinExports(auth, fixture::limit) { fixture.jobs.add(it) }
+    return Handlers(handlers::save, { request, id ->
+        val approval = handlers.authorize(request, id)
+        check(approval.headers["Cache-Control"] == "no-store")
+        approval.token
+    }, handlers::export)
+}
+
+private fun javaHandlers(fixture: Fixture): Handlers {
+    fun Request.java() = Exports.Request(user, consumer, key, origin, clientIp)
+    fun Exports.Request.kotlin() = Request(user(), consumer(), key(), origin(), clientIp())
+
+    val auth = object : Exports.Authorizer {
+        override fun issue(request: Exports.Request, id: String) = fixture.issue(request.kotlin(), id)
+        override fun redeem(request: Exports.Request, id: String, token: String) =
+            fixture.redeem(request.kotlin(), id, token)
+    }
+    val handlers = Exports(auth, fixture::limit) { fixture.jobs.add(Job(it.id(), it.skus())) }
+    return Handlers(
+        { request, skus -> handlers.save(request.java(), skus) },
+        { request, id ->
+            val approval = handlers.authorize(request.java(), id)
+            check(approval.headers()["Cache-Control"] == "no-store")
+            approval.token()
+        },
+        { request, id, token -> handlers.export(request.java(), id, token) },
+    )
+}
+
+private fun checkExports(create: (Fixture) -> Handlers) {
+    val fixture = Fixture()
+    val handlers = create(fixture)
+    val selection = mutableListOf("A100")
+    val id = handlers.save(owner, selection)
+    selection.add("B200")
+    val other = handlers.save(owner, selection)
+    check(id != other)
+
+    denied { handlers.export(owner, id, "unissued") }
+    fixture.allow = false
+    denied { handlers.authorize(owner, id) }
+    check(fixture.attempts == 0)
+    fixture.allow = true
+    fixture.unavailable = true
+    denied { handlers.authorize(owner, id) }
+    fixture.unavailable = false
+    fixture.emptyToken = true
+    denied { handlers.authorize(owner, id) }
+    fixture.emptyToken = false
+    check(fixture.issues == 0)
+
+    val token = handlers.authorize(owner, id)
+    val afterApproval = fixture.attempts
+    for (changed in listOf(
+        owner.copy(user = "bob"),
+        owner.copy(consumer = "other"),
+        owner.copy(key = "different-key"),
+        owner.copy(origin = "https://other.example"),
+        owner.copy(clientIp = "192.0.2.2"),
+    )) {
+        denied { handlers.authorize(changed, id) }
+        denied { handlers.export(changed, id, token) }
+    }
+    denied { handlers.export(owner, id, null) }
+    denied { handlers.export(owner, id, " ") }
+    check(fixture.attempts == afterApproval)
+    handlers.authorize(owner, other)
+    denied { handlers.export(owner, other, token) }
+    fixture.unavailable = true
+    denied { handlers.export(owner, id, token) }
+    fixture.unavailable = false
+    fixture.approvals.remove(token) // The approval has expired.
+    denied { handlers.export(owner, id, token) }
+    check(fixture.jobs.isEmpty() && fixture.redemptions == 0)
+
+    val renewed = handlers.authorize(owner, id)
+    val workers = Executors.newFixedThreadPool(2)
+    try {
+        val ready = CountDownLatch(2)
+        val results = List(2) {
+            workers.submit<Boolean> {
+                ready.countDown()
+                ready.await()
+                runCatching { handlers.export(owner, id, renewed) }.isSuccess
             }
         }
+        check(results.count { it.get() } == 1)
+    } finally {
+        workers.shutdownNow()
     }
-
-    fun send(status: Int, token: String? = null): String? {
-        request.response.clear()
-        request.issued = null
-        request.route = if (token == null) "/exports/authorize" else "/exports"
-        request.headers["X-Export-Token"] = listOfNotNull(token)
-        check(handle(request, validator) == status)
-        check(request.response["Cache-Control"] == "no-store")
-        check((request.issued != null) == (status == 200))
-        if (status == 429) check(request.response["Retry-After"] == "2")
-        return request.issued
-    }
-
-    request.user = ""
-    send(401)
-    request.user = "other"
-    send(403)
-    request.user = "owner"
-    request.job = ExportExchange.Approval("export-1", "owner", "")
-    send(403)
-    request.job = ExportExchange.Approval("export-1", "owner", "store")
-    request.headers.remove("Origin")
-    send(403)
-    request.headers["Origin"] = listOf("https://shop.example")
-    send(403, "")
-    check(checks == 0)
-    request.route = "/exports/authorize"
-    check(handle(request) { decision("valid") } == 403)
-    check(handle(request) { decision("authorization_issued") } == 403)
-    request.headers["Origin"] = listOf("https://other.example")
-    send(403)
-    request.headers["Origin"] = listOf("https://shop.example")
-    request.peer = "192.0.2.2"
-    send(429)
-    request.peer = "192.0.2.1"
-    val expired = send(200)!!
-    now += 60
-    send(403, expired)
-    val token = send(200)!!
-    request.job = ExportExchange.Approval("export-2", "owner", "store")
-    send(403, token)
-    request.job = ExportExchange.Approval("export-1", "owner", "store")
-    request.user = "other"
-    send(403, token)
-    request.user = "owner"
-    send(503, "timeout")
-    check(request.jobs.isEmpty())
-    send(202, token)
-    send(403, token)
-    check(request.jobs == listOf("export-1"))
+    denied { handlers.export(owner, id, renewed) }
+    denied { handlers.authorize(owner, id) }
+    check(fixture.redemptions == 1)
+    check(fixture.jobs.single() == Job(id, listOf("A100")))
 }
 
 fun main() {
-    verify(Exports::handle)
-    verify(::handleExport)
+    checkReads { command, key, allowed ->
+        read(command, key, { k, scope -> allowed(k, scope, false) }, { k, scope -> allowed(k, scope, true) })
+    }
+    checkReads { command, key, allowed ->
+        Inventory.read(command, key, { k, scope -> allowed(k, scope, false) }, { k, scope -> allowed(k, scope, true) })
+    }
+    checkExports(::javaHandlers)
+    checkExports(::kotlinHandlers)
+    println("Java and Kotlin inventory and export checks passed.")
 }

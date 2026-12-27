@@ -1,1 +1,6 @@
 /inventory
+/inventory.exe
+/ukku.json
+/.ukku-state/
+*.key
+*.pem
